@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -31,15 +32,22 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		proxyPassword = cfg.MultiPort.Password
 	}
 
+	// Keep permanent operator bans next to the config file so they survive restarts.
+	blacklistFile := ""
+	if path := cfg.FilePath(); path != "" {
+		blacklistFile = filepath.Join(filepath.Dir(path), "manual_blacklist.json")
+	}
+
 	monitorCfg := monitor.Config{
-		Enabled:          cfg.ManagementEnabled(),
-		Listen:           cfg.Management.Listen,
-		ProbeTarget:      cfg.Management.ProbeTarget,
-		Password:         cfg.Management.Password,
-		ProxyUsername:    proxyUsername,
-		ProxyPassword:    proxyPassword,
-		ExternalIP:       cfg.ExternalIP,
-		ProbeConcurrency: cfg.ProbeConcurrencyOrDefault(),
+		Enabled:             cfg.ManagementEnabled(),
+		Listen:              cfg.Management.Listen,
+		ProbeTarget:         cfg.Management.ProbeTarget,
+		Password:            cfg.Management.Password,
+		ProxyUsername:       proxyUsername,
+		ProxyPassword:       proxyPassword,
+		ExternalIP:          cfg.ExternalIP,
+		ProbeConcurrency:    cfg.ProbeConcurrencyOrDefault(),
+		ManualBlacklistFile: blacklistFile,
 	}
 
 	// Create and start BoxManager

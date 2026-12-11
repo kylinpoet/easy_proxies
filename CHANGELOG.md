@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Subscription management page**: one card per source with enable/disable, an independent timed-refresh toggle, single-source refresh, exclusive activation, deletion and creation, plus its node count, last attempt/success time and last error. A global timed-refresh master switch and a refresh-all action sit above the cards, and per-source history is persisted to `subscription_status.json` with atomic `0600` writes.
+- **Permanent and batch blacklisting**: manual bans are permanent unless an explicit duration is supplied (`permanent: false` keeps the timed behaviour), and `POST /api/nodes/batch-blacklist` / `POST /api/nodes/batch-release` apply the same policy to many nodes. Permanent bans ignore probes, expiry and the all-banned recovery path until explicitly released.
+- New endpoints `GET/POST /api/subscriptions`, `GET/PUT/PATCH/DELETE /api/subscriptions/{id}`, `PATCH /api/subscriptions/{id}/enabled|auto-refresh`, `POST /api/subscriptions/{id}/refresh|activate` and `PATCH /api/subscription/auto-refresh`. The legacy URL-list form of `PUT /api/subscription/config` remains supported.
+
+### Changed
+- Subscription configuration moved out of **System settings** into the **Subscription management** page. Saving settings now only stages core settings, and `PUT /api/settings` no longer carries subscription fields, so it cannot overwrite configured sources.
+- Adding or editing a source fetches only that source, and metadata-only edits (name, interval, auto-refresh) do not fetch at all. Disabling or deleting a source reconciles the node pool immediately; a targeted refresh falls back to a full fetch when other enabled sources have no cache, so their nodes are not dropped.
+
+### Fixed
+- Refreshing a disabled source records status history without reloading nodes, and disabling the last enabled source removes its subscription nodes instead of leaving them serving traffic.
+- Per-source failures now report the actual error and keep the previous subscription set, instead of being hidden behind a single aggregate status.
+
+### Validation
+- Add API and scheduling regressions for per-source CRUD, targeted refreshes, exclusive activation, the global auto-refresh switch, sidecar restoration and dropping the last disabled source, plus permanent/batch blacklist coverage and browser tests for the subscription cards.
+
 ## [4.1.1] - 2026-12-08
 
 ### Fixed

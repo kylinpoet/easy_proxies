@@ -464,6 +464,19 @@
     .session-stats dd { font-family: var(--font-mono); font-size: 20px; font-weight: 600; }
     .session-table { min-width: 850px; }
     .empty-message { padding: 36px 20px; text-align: center; color: var(--text-muted); font-size: 13px; line-height: 1.8; }
+
+    /* Subscription manager: one card per source with per-source sync history. */
+    .sub-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .subscription-list { display: flex; flex-direction: column; gap: 12px; }
+    .subscription-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
+    .subscription-card.is-disabled { opacity: .68; }
+    .subscription-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .subscription-card-name { font-size: 15px; font-weight: 700; }
+    .subscription-card-url { margin-top: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); word-break: break-all; }
+    .subscription-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12px; color: var(--text-muted); }
+    .subscription-meta .is-error { color: var(--error); word-break: break-all; }
+    .subscription-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    @media (max-width: 900px) { .sub-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .modal { width: min(440px,calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; border-radius: 12px; }
     .toast-container { max-width: calc(100vw - 32px); right: 16px; bottom: 16px; }
     .toast { line-height: 1.5; max-width: 440px; }
@@ -627,6 +640,10 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
         节点配置
       </button>
+      <button type="button" class="nav-item" onclick="switchTab('subscriptions')" aria-controls="subscriptionsTab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-refresh"/></svg>
+        订阅管理
+      </button>
       <button type="button" class="nav-item" onclick="switchTab('debug')" aria-controls="debugTab">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
         诊断分析
@@ -766,13 +783,21 @@
           <span class="filter-count" id="nodeFilterCount"></span>
         </div>
         <div class="panel">
-          <div class="panel-header">
+          <div class="panel-header" style="flex-wrap:wrap;gap:10px;">
             <div class="panel-title">节点监控列表</div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto;">
+              <span class="filter-count" id="nodeSelectionCount">已选 0</span>
+              <button type="button" class="btn btn-sm" onclick="selectVisibleNodes()">全选当前</button>
+              <button type="button" class="btn btn-sm" onclick="clearNodeSelection()">清空选择</button>
+              <button type="button" class="btn btn-sm btn-danger" onclick="batchBlacklistNodes()">批量拉黑</button>
+              <button type="button" class="btn btn-sm btn-primary" onclick="batchReleaseNodes()">批量还原</button>
+            </div>
           </div>
           <div class="table-container">
             <table>
               <thead>
                 <tr>
+                  <th scope="col"><input type="checkbox" id="selectAllNodes" onchange="toggleAllNodes(this.checked)" title="全选/取消当前筛选结果" /></th>
                   <th scope="col">状态</th>
                   <th scope="col">地域</th>
                   <th scope="col">名称 (Name/Tag)</th>
@@ -899,6 +924,48 @@
         </div>
       </div>
 
+      <!-- Subscriptions Tab -->
+      <div id="subscriptionsTab" class="tab-content">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">SUBSCRIPTION SOURCES</div>
+            <h1>订阅管理</h1>
+            <p>集中管理订阅源、同步状态与运行时节点。禁用或独占启用会立即更新节点池。</p>
+          </div>
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button type="button" class="btn" onclick="openSubscriptionDialog()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-plus"/></svg> 新增订阅
+            </button>
+            <button type="button" class="btn btn-primary" id="refreshAllSubsBtn" onclick="refreshAllSubscriptions()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-refresh"/></svg> 全量刷新
+            </button>
+          </div>
+        </div>
+
+        <div class="sub-stats">
+          <div class="stat-panel"><div class="stat-title">订阅总数</div><div class="stat-value" id="subStatTotal">0</div><div class="stat-sub">已配置的订阅源</div></div>
+          <div class="stat-panel"><div class="stat-title">已启用</div><div class="stat-value" style="color: var(--success);" id="subStatEnabled">0</div><div class="stat-sub">参与运行时同步</div></div>
+          <div class="stat-panel"><div class="stat-title">节点总数</div><div class="stat-value" id="subStatNodes">0</div><div class="stat-sub">订阅提供的节点</div></div>
+          <div class="stat-panel"><div class="stat-title">异常订阅</div><div class="stat-value" style="color: var(--error);" id="subStatErrors">0</div><div class="stat-sub">最近同步有错误</div></div>
+        </div>
+
+        <div class="panel" style="margin-bottom:16px;">
+          <div class="panel-header">
+            <div class="panel-title">定时更新</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="badge badge-offline" id="subAutoRefreshBadge">读取中</span>
+              <button type="button" class="btn btn-sm" id="subAutoRefreshToggle" onclick="toggleGlobalSubscriptionAutoRefresh()">读取中…</button>
+            </div>
+          </div>
+          <div style="padding: 0 16px 14px; font-size: 12px; color: var(--text-muted);">
+            定时更新由本页总开关与每个订阅自身的「定时更新」开关共同决定。单次刷新与全量刷新不受该开关限制。
+          </div>
+        </div>
+
+        <div class="subscription-list" id="subscriptionCardList"></div>
+        <div class="empty-message" id="subscriptionCardsEmpty" hidden>暂无订阅。点击「新增订阅」添加第一个订阅源。</div>
+      </div>
+
       <!-- Debug Tab -->
       <div id="debugTab" class="tab-content">
         <div class="overview-grid">
@@ -968,7 +1035,7 @@
       <div id="settingsTab" class="tab-content">
         <div style="max-width: 800px; margin: 0 auto;">
           <div style="font-size: 20px; font-weight: 700; margin-bottom: 24px; color: var(--text-main);">系统设置</div>
-          <div id="savedSettingsPending" class="notice" hidden style="margin-bottom:16px"><div><strong>核心设置已保存，等待应用</strong><br/>管理密码已立即生效。其余核心设置需要重载；当前未保存的订阅草稿仍可编辑。</div><button type="button" class="btn" onclick="triggerReload()">重载核心</button></div>
+          <div id="savedSettingsPending" class="notice" hidden style="margin-bottom:16px"><div><strong>核心设置已保存，等待应用</strong><br/>管理密码已立即生效。其余核心设置需要重载。</div><button type="button" class="btn" onclick="triggerReload()">重载核心</button></div>
           <form onsubmit="handleSettingsSave(event)">
 
             <div class="panel" style="margin-bottom: 16px;">
@@ -1106,31 +1173,6 @@
               </div>
             </div>
 
-            <div class="panel" style="margin-bottom: 16px;">
-              <div class="panel-header"><div class="panel-title">订阅配置</div></div>
-              <div style="padding: 16px;">
-                <div class="checkbox-grid">
-                  <div class="checkbox-row"><input type="checkbox" id="settingSubEnabled" /><label for="settingSubEnabled">启用订阅自动刷新</label></div>
-                </div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-                  <div class="form-group">
-                    <label for="settingSubInterval">刷新间隔</label>
-                    <select id="settingSubInterval" class="setting-input">
-                      <option value="10m">10 分钟</option><option value="30m">30 分钟</option>
-                      <option value="1h">1 小时</option><option value="3h">3 小时</option>
-                      <option value="6h">6 小时</option><option value="12h">12 小时</option>
-                      <option value="24h">24 小时</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="form-group" style="margin-top: 12px;">
-                  <label for="settingSubURLs">订阅链接 (每行一个 URL)</label>
-                  <textarea id="settingSubURLs" rows="4" class="setting-input" placeholder="https://example.com/subscribe?token=xxx" style="resize:vertical; font-size:12px;"></textarea>
-                </div>
-                <div style="font-size: 11px; color: var(--success); margin-top: 8px;">订阅配置变更保存后立即生效</div>
-              </div>
-            </div>
-
             <div style="display: flex; justify-content: flex-end; gap: 12px; padding: 8px 0 24px;">
               <button type="submit" class="btn btn-primary" id="settingsSaveBtn" disabled style="padding: 10px 32px; font-size: 14px;">保存配置</button>
             </div>
@@ -1169,6 +1211,30 @@
       </section>
       <section><h2>或用 Docker 命令更新镜像</h2><label class="sr-only" for="updateCommands">Docker 更新命令</label><textarea id="updateCommands" class="ai-code" readonly rows="3" spellcheck="false"></textarea><div class="update-actions"><button type="button" class="btn" id="updateCopyBtn" onclick="copyUpdateCommands()">复制命令</button></div></section>
       <p id="updateStatus" class="ai-dialog-status" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
+
+  <!-- Native subscription dialog: create or edit one source. -->
+  <dialog id="subscriptionDialog" class="ai-dialog" aria-labelledby="subscriptionDialogTitle">
+    <div class="panel-header"><div><div class="eyebrow">SUBSCRIPTION SOURCE</div><h1 id="subscriptionDialogTitle">新增订阅</h1></div><form method="dialog"><button class="btn" autofocus>取消</button></form></div>
+    <div class="ai-body">
+      <section>
+        <div class="form-group"><label for="subDialogName">订阅名称</label><input id="subDialogName" class="setting-input" maxlength="80" autocomplete="off" placeholder="例如：主力节点" /></div>
+        <div class="form-group" style="margin-top:12px;"><label for="subDialogURL">订阅地址</label><input id="subDialogURL" class="setting-input" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/subscribe" /></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:12px;">
+          <div class="form-group"><label for="subDialogInterval">更新间隔</label><select id="subDialogInterval" class="setting-input"></select></div>
+          <div class="form-group"><label for="subDialogTimeout">抓取超时</label><input id="subDialogTimeout" class="setting-input" value="30s" placeholder="30s" /></div>
+        </div>
+        <div style="display:flex;gap:20px;flex-wrap:wrap;margin-top:14px;">
+          <div class="checkbox-row"><input type="checkbox" id="subDialogEnabled" checked /><label for="subDialogEnabled">启用订阅</label></div>
+          <div class="checkbox-row"><input type="checkbox" id="subDialogAuto" checked /><label for="subDialogAuto">定时更新</label></div>
+        </div>
+        <div class="notice error-banner" id="subDialogError" role="alert" hidden style="margin-top:14px;margin-bottom:0;"></div>
+      </section>
+      <div class="copy-actions">
+        <button type="button" class="btn btn-primary" id="subDialogSave" onclick="saveSubscriptionDialog()">保存</button>
+        <button type="button" class="btn" onclick="document.getElementById('subscriptionDialog').close()">取消</button>
+      </div>
     </div>
   </dialog>
 
@@ -1248,9 +1314,9 @@
     let sweepWasActive = false;
     let currentRegionFilter = 'all';
     let nodeRenderLimit = 300;
+    const selectedNodes = new Set();
     let isEditMode = false;
     let configNodes = [];
-    let _savedSubSnapshot = '';
     let _savedCoreSnapshot = '';
     let settingsLoaded = false;
     let authReady = false;
@@ -1320,7 +1386,7 @@
     async function apiFetch(path, options = {}) {
       // Reload and subscription writes legitimately include health checks and
       // draining old cores. They get a longer finite deadline than snapshots.
-      const slowOperation=options.method && options.method!=='GET' && (path.startsWith('/api/subscription/') || path==='/api/reload');
+      const slowOperation=options.method && options.method!=='GET' && (path.startsWith('/api/subscription/') || path.startsWith('/api/subscriptions') || path==='/api/reload');
       const { timeoutMs = slowOperation ? 300000 : 15000, ...requestOptions } = options;
       const controller = new AbortController();
       const externalSignal = requestOptions.signal;
@@ -1373,7 +1439,7 @@
     }
     function clearLogoutData() {
       configNodes=[]; allNodesCache=[]; proxySessions=[]; window._debugNodes=[];
-      _savedCoreSnapshot=''; _savedSubSnapshot=''; settingsLoaded=false;
+      _savedCoreSnapshot=''; settingsLoaded=false;
       document.querySelectorAll('#settingsTab input[type="password"], #settingsTab textarea, #nodeUri').forEach(field=>field.value='');
       document.getElementById('settingsSaveBtn').disabled=true;
       document.getElementById('configNodesTableBody').innerHTML='';
@@ -1413,7 +1479,7 @@
     }
     document.addEventListener('keydown',e => {
       // Native modal focus and Escape handling must not enter the legacy nav trap.
-      if (document.getElementById('aiInstallDialog').open || document.getElementById('updateDialog').open) return;
+      if (document.getElementById('aiInstallDialog').open || document.getElementById('updateDialog').open || document.getElementById('subscriptionDialog').open) return;
       if (e.key === 'Escape') {
         if (document.getElementById('nodeModalOverlay').classList.contains('show')) closeModal('nodeModalOverlay');
         if (document.body.classList.contains('nav-open')) { toggleSidebar(false); document.getElementById('mobileMenuBtn').focus(); }
@@ -1453,13 +1519,13 @@
         if (document.getElementById('aiTab').classList.contains('active')) loadAIConnection();
         if(document.getElementById('settingsTab').classList.contains('active') && !settingsLoaded) loadSettingsPage();
         if (pendingReloadAfterLogin) {
-          showToast('已登录。管理密码已生效，其余设置请点击「重载核心」应用；未保存的订阅更改仍保留。');
+          showToast('已登录。管理密码已生效，其余设置请点击「重载核心」应用。');
           pendingReloadAfterLogin=false;
         }
       } catch (ex) { error.textContent=ex.message; error.style.display='block'; }
       finally { button.disabled=false; }
     }
-    const PAGE_TITLES={dashboard:'监控看板',sessions:'会话路由',ai:'AI 接入',manage:'节点配置',debug:'诊断分析',logs:'控制台日志',settings:'系统设置'};
+    const PAGE_TITLES={dashboard:'监控看板',sessions:'会话路由',ai:'AI 接入',manage:'节点配置',subscriptions:'订阅管理',debug:'诊断分析',logs:'控制台日志',settings:'系统设置'};
     function switchTab(name) {
       if (!PAGE_TITLES[name]) return;
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
@@ -1474,6 +1540,7 @@
       if (name === 'dashboard') setTimeout(updateDashboardCharts,100);
       if (name === 'sessions') loadProxySessions();
       if (name === 'manage') loadConfigNodes();
+      if (name === 'subscriptions') loadSubscriptionsPage();
       if (name === 'debug') loadDebugData();
       syncLiveResources();
       if (name === 'settings') loadSettingsPage();
@@ -1489,6 +1556,7 @@
         if(document.hidden || !authReady) return;
         if(document.getElementById('dashboardTab').classList.contains('active')) refresh();
         if(document.getElementById('sessionsTab').classList.contains('active')) loadProxySessions();
+        if(document.getElementById('subscriptionsTab').classList.contains('active')) loadSubscriptionsPage(true);
       },10000);
     }
     function stopAutoRefresh() { clearInterval(autoRefreshInterval); autoRefreshInterval=null; }
@@ -1792,6 +1860,7 @@
     }
 
     function renderNodes(nodes) {
+      updateSelectionCount();
       const tbody = document.getElementById('nodesTableBody');
       const hint = document.getElementById('nodesPagingHint');
       if (!nodes.length) { tbody.innerHTML = ''; const empty=document.getElementById('emptyState'); empty.textContent=allNodesCache.length ? '没有匹配的节点，请调整搜索或筛选条件。' : '暂无节点，请添加节点或配置订阅。'; empty.style.display='block'; if(hint) hint.style.display='none'; return;}
@@ -1802,12 +1871,13 @@
         const ms = Number.isFinite(n.last_latency_ms) ? n.last_latency_ms : -1;
         let badge = '', statusText = '';
         const status=nodeStatus(n);
-        if(status === 'blacklisted') { badge='badge-error'; statusText='已拉黑'; }
+        if(status === 'blacklisted') { badge='badge-error'; statusText=n.blacklisted_permanent ? '永久拉黑' : '已拉黑'; }
         else if(status === 'pending') { badge='badge-offline'; statusText='等待检查'; }
         else if(status === 'unavailable') { badge='badge-error'; statusText='不可用'; }
         else { badge='badge-healthy'; statusText='健康在线'; }
 
         return `<tr>
+          <td><input type="checkbox" data-node-tag="${escapeHtml(n.tag)}" ${selectedNodes.has(n.tag) ? 'checked' : ''} onchange="toggleNodeSelection('${escapeAttrJs(n.tag)}',this.checked)" title="选择该节点" /></td>
           <td><span class="badge ${badge}" title="${escapeHtml(n.last_error || statusText)}">${statusText}</span></td>
           <td>${escapeHtml((n.region||'other').toUpperCase())}</td>
           <td>
@@ -1860,12 +1930,71 @@
     }
 
     async function blacklistNode(tag) {
-      if(!confirm('确定拉黑该节点 24 小时？')) return;
+      if(!confirm('确定永久拉黑该节点？此后只能通过「解封」或「批量还原」恢复。')) return;
       try {
-        const r = await apiFetch('/api/nodes/'+encodeURIComponent(tag)+'/blacklist', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({duration:'24h'})});
+        const r = await apiFetch('/api/nodes/'+encodeURIComponent(tag)+'/blacklist', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({permanent:true})});
         const d = await r.json();
         if(d.error) showToast(d.error, 'error'); else { showToast(d.message); refresh(); }
       } catch(e) { showToast('拉黑失败：' + e.message, 'error'); }
+    }
+
+    // Batch selection persists by tag across filtering and paged rendering.
+    function updateSelectionCount() {
+      const el = document.getElementById('nodeSelectionCount');
+      if(el) el.textContent = `已选 ${selectedNodes.size}`;
+      const all = document.getElementById('selectAllNodes');
+      if(all) {
+        const visible = [...document.querySelectorAll('#nodesTableBody input[data-node-tag]')];
+        all.checked = visible.length > 0 && visible.every(cb => selectedNodes.has(cb.dataset.nodeTag));
+      }
+    }
+    function toggleNodeSelection(tag, checked) {
+      if(checked) selectedNodes.add(tag); else selectedNodes.delete(tag);
+      updateSelectionCount();
+    }
+    function selectedTags() {
+      const known = new Set(allNodesCache.map(n => n.tag));
+      for(const tag of selectedNodes) { if(!known.has(tag)) selectedNodes.delete(tag); }
+      return [...selectedNodes];
+    }
+    function selectVisibleNodes() {
+      document.querySelectorAll('#nodesTableBody input[data-node-tag]').forEach(cb => { cb.checked = true; selectedNodes.add(cb.dataset.nodeTag); });
+      updateSelectionCount();
+    }
+    function clearNodeSelection() {
+      selectedNodes.clear();
+      document.querySelectorAll('#nodesTableBody input[data-node-tag]').forEach(cb => { cb.checked = false; });
+      const all = document.getElementById('selectAllNodes'); if(all) all.checked = false;
+      updateSelectionCount();
+    }
+    function toggleAllNodes(checked) {
+      document.querySelectorAll('#nodesTableBody input[data-node-tag]').forEach(cb => {
+        cb.checked = checked;
+        if(checked) selectedNodes.add(cb.dataset.nodeTag); else selectedNodes.delete(cb.dataset.nodeTag);
+      });
+      updateSelectionCount();
+    }
+    async function batchBlacklistNodes() {
+      const tags = selectedTags();
+      if(!tags.length) { showToast('请先选择节点','error'); return; }
+      if(!confirm(`确定永久拉黑选中的 ${tags.length} 个节点？此后只能通过「解封」或「批量还原」恢复。`)) return;
+      try {
+        const d = await requestJSON('/api/nodes/batch-blacklist', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tags, permanent:true})});
+        if(d.error) { showToast(d.error,'error'); return; }
+        showToast(`已永久拉黑 ${d.count} 个节点`);
+        clearNodeSelection(); refresh();
+      } catch(e) { showToast('批量拉黑失败：' + e.message, 'error'); }
+    }
+    async function batchReleaseNodes() {
+      const tags = selectedTags();
+      if(!tags.length) { showToast('请先选择节点','error'); return; }
+      if(!confirm(`确定还原选中的 ${tags.length} 个节点？`)) return;
+      try {
+        const d = await requestJSON('/api/nodes/batch-release', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tags})});
+        if(d.error) { showToast(d.error,'error'); return; }
+        showToast(`已还原 ${d.count} 个节点`);
+        clearNodeSelection(); refresh();
+      } catch(e) { showToast('批量还原失败：' + e.message, 'error'); }
     }
 
     // Probe All
@@ -1952,6 +2081,267 @@
         const res = await r.json();
         if(res.error) showToast(res.error, 'error'); else { showToast(`成功获取 ${res.node_count} 节点`); refresh(); }
       } catch(e) { showToast('失败'+e, 'error'); }
+    }
+
+    // Subscription manager tab: one card per source, mirroring the API so the
+    // page never invents state the backend does not own.
+    let subManagerItems = [];
+    let subManagerStatus = { enabled: false, auto_refresh: false, items: [], node_count: 0, is_refreshing: false, nodes_modified: false };
+    let subManagerBusy = false;
+    let subDialogEditingId = null;
+
+    function subStatusKey(item) { return item.id || item.url; }
+    function formatSubInterval(value) {
+      const seconds = durationSeconds(value);
+      if (!seconds) return String(value || '');
+      if (seconds % 3600 === 0) return `${seconds / 3600} 小时`;
+      if (seconds % 60 === 0) return `${seconds / 60} 分钟`;
+      return `${seconds} 秒`;
+    }
+    function subFormatMoment(value, fallback) {
+      if (!value || String(value).startsWith('0001-')) return fallback;
+      return formatTime(value);
+    }
+    function findSubscriptionStatus(item) {
+      const items = Array.isArray(subManagerStatus.items) ? subManagerStatus.items : [];
+      return items.find(it => (item.id && it.id === item.id) || (item.url && it.url === item.url)) || null;
+    }
+
+    async function loadSubscriptionsPage(silent = false) {
+      if (!authReady) return;
+      const epoch = authEpoch;
+      try {
+        const [listResp, statusResp] = await Promise.all([
+          apiFetch('/api/subscriptions'),
+          apiFetch('/api/subscription/status').catch(() => null),
+        ]);
+        if (epoch !== authEpoch || !authReady) return;
+        const list = await listResp.json();
+        subManagerItems = Array.isArray(list.subscriptions) ? list.subscriptions : [];
+        subManagerStatus = { enabled: false, auto_refresh: false, items: [], node_count: 0, is_refreshing: false, nodes_modified: false };
+        if (statusResp && statusResp.ok) {
+          const status = await statusResp.json();
+          if (status && typeof status === 'object') subManagerStatus = status;
+        }
+        renderSubscriptionsPage();
+      } catch (e) {
+        if (!silent) showToast('订阅列表读取失败：' + e.message, 'error');
+      }
+    }
+
+    function renderSubscriptionsPage() {
+      const list = document.getElementById('subscriptionCardList');
+      if (!list) return;
+      const enabledCount = subManagerItems.filter(item => item.enabled).length;
+      const totalNodes = Number(subManagerStatus.node_count || 0) ||
+        subManagerItems.reduce((sum, item) => sum + Number((findSubscriptionStatus(item) || {}).node_count || 0), 0);
+      const errorCount = subManagerItems.filter(item => (findSubscriptionStatus(item) || {}).last_error).length;
+      document.getElementById('subStatTotal').textContent = subManagerItems.length;
+      document.getElementById('subStatEnabled').textContent = enabledCount;
+      document.getElementById('subStatNodes').textContent = totalNodes;
+      document.getElementById('subStatErrors').textContent = errorCount;
+      const badge = document.getElementById('subAutoRefreshBadge');
+      const autoRefreshOn = !!subManagerStatus.auto_refresh;
+      badge.textContent = autoRefreshOn ? '总开关已开启' : '总开关已关闭';
+      badge.className = 'badge ' + (autoRefreshOn ? 'badge-healthy' : 'badge-offline');
+      const autoToggle = document.getElementById('subAutoRefreshToggle');
+      if (autoToggle) {
+        autoToggle.textContent = autoRefreshOn ? '停止定时更新' : '启用定时更新';
+        autoToggle.disabled = !!subManagerBusy;
+      }
+      document.getElementById('subscriptionCardsEmpty').hidden = subManagerItems.length > 0;
+      list.innerHTML = subManagerItems.map((item, index) => {
+        const st = findSubscriptionStatus(item) || {};
+        const exclusive = item.enabled && enabledCount === 1 && subManagerItems.length > 1;
+        const autoOff = !item.auto_refresh || !autoRefreshOn;
+        const refreshing = !!st.is_refreshing;
+        const busy = subManagerBusy || refreshing;
+        const badges = [
+          `<span class="badge ${item.enabled ? 'badge-healthy' : 'badge-offline'}">${item.enabled ? '已启用' : '已禁用'}</span>`,
+          `<span class="badge ${Number(st.node_count || 0) > 0 ? 'badge-warning' : 'badge-offline'}">${Number(st.node_count || 0)} 节点</span>`,
+        ];
+        if (exclusive) badges.push('<span class="badge badge-warning">独占运行</span>');
+        if (refreshing) badges.push('<span class="badge badge-warning">同步中…</span>');
+        const autoLabel = autoOff ? '已禁用自动刷新' : `自动更新 · ${escapeHtml(formatSubInterval(item.interval))}`;
+        const disabled = busy ? ' disabled' : '';
+        return `<article class="subscription-card ${item.enabled ? '' : 'is-disabled'}">
+          <div class="subscription-card-head"><span class="subscription-card-name">${escapeHtml(item.name || '未命名订阅')}</span>${badges.join('')}</div>
+          <div class="subscription-card-url">${escapeHtml(item.url || '')}</div>
+          <div class="subscription-meta">
+            <span>${escapeHtml(autoLabel)}</span>
+            <span>最近成功：${escapeHtml(subFormatMoment(st.last_success, '尚未成功'))}</span>
+            <span>最近尝试：${escapeHtml(subFormatMoment(st.last_attempt, '尚未尝试'))}</span>
+            <span>超时：${escapeHtml(item.timeout && item.timeout !== '0s' ? item.timeout : '30s')}</span>
+            ${st.last_error ? `<span class="is-error" title="${escapeHtml(st.last_error)}">错误：${escapeHtml(st.last_error)}</span>` : ''}
+          </div>
+          <div class="subscription-actions">
+            <button type="button" class="btn btn-sm" onclick="editSubscriptionItem(${index})"${disabled}>编辑</button>
+            <button type="button" class="btn btn-sm" onclick="toggleSubscriptionEnabled(${index})"${disabled}>${item.enabled ? '禁用' : '启用'}</button>
+            <button type="button" class="btn btn-sm" onclick="toggleSubscriptionAutoRefresh(${index})"${disabled}>${item.auto_refresh ? '停止自动刷新' : '启用自动刷新'}</button>
+            <button type="button" class="btn btn-sm" onclick="refreshSubscriptionItem(${index})"${disabled}>${refreshing ? '刷新中…' : '刷新'}</button>
+            <button type="button" class="btn btn-sm" onclick="activateSubscription(${index})"${busy || exclusive ? ' disabled' : ''}>独占启用</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="deleteSubscriptionItem(${index})"${disabled}>删除</button>
+          </div>
+        </article>`;
+      }).join('');
+    }
+
+    async function subscriptionAction(work, successText) {
+      if (subManagerBusy) return;
+      subManagerBusy = true;
+      renderSubscriptionsPage();
+      try {
+        await work();
+        showToast(successText);
+      } catch (e) {
+        showToast(e.message || '订阅操作失败', 'error');
+      } finally {
+        subManagerBusy = false;
+        await loadSubscriptionsPage(true);
+      }
+    }
+
+    function toggleSubscriptionEnabled(index) {
+      const item = subManagerItems[index];
+      if (!item || !item.id) return;
+      return subscriptionAction(
+        () => apiFetch(`/api/subscriptions/${encodeURIComponent(item.id)}/enabled`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled: !item.enabled})}),
+        item.enabled ? '订阅已禁用' : '订阅已启用');
+    }
+    function toggleSubscriptionAutoRefresh(index) {
+      const item = subManagerItems[index];
+      if (!item || !item.id) return;
+      return subscriptionAction(
+        () => apiFetch(`/api/subscriptions/${encodeURIComponent(item.id)}/auto-refresh`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled: !item.auto_refresh})}),
+        item.auto_refresh ? '已停止自动刷新' : '已启用自动刷新');
+    }
+    function activateSubscription(index) {
+      const item = subManagerItems[index];
+      if (!item || !item.id) return;
+      if (!confirm(`独占启用「${item.name || item.url}」？其他订阅将被禁用，只保留该来源的节点。`)) return;
+      return subscriptionAction(
+        () => apiFetch(`/api/subscriptions/${encodeURIComponent(item.id)}/activate`, {method:'POST'}),
+        `已独占启用 ${item.name || '订阅'}`);
+    }
+    function deleteSubscriptionItem(index) {
+      const item = subManagerItems[index];
+      if (!item || !item.id) return;
+      if (!confirm(`确认删除订阅「${item.name || item.url}」？此操作会立即更新节点池。`)) return;
+      return subscriptionAction(
+        () => apiFetch(`/api/subscriptions/${encodeURIComponent(item.id)}`, {method:'DELETE'}),
+        '订阅已删除');
+    }
+
+    async function toggleGlobalSubscriptionAutoRefresh() {
+      if (subManagerBusy) return;
+      const target = !subManagerStatus.auto_refresh;
+      subManagerBusy = true;
+      renderSubscriptionsPage();
+      try {
+        await apiFetch('/api/subscription/auto-refresh', {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled: target})});
+        showToast(target ? '已启用定时更新' : '已停止定时更新');
+      } catch (e) {
+        showToast(e.message || '定时更新设置失败', 'error');
+      } finally {
+        subManagerBusy = false;
+        await loadSubscriptionsPage(true);
+      }
+    }
+
+    async function refreshSubscriptionItem(index) {
+      const item = subManagerItems[index];
+      if (!item || subManagerBusy) return;
+      subManagerBusy = true;
+      renderSubscriptionsPage();
+      showFullscreenLoading('刷新订阅…', `正在拉取「${item.name || item.url}」并重载节点`);
+      try {
+        await apiFetch(`/api/subscriptions/${encodeURIComponent(item.id)}/refresh`, {method:'POST'});
+        showToast(`${item.name || '订阅'} 刷新完成`);
+        refresh();
+      } catch (e) {
+        showToast(e.message || '刷新失败', 'error');
+      } finally {
+        hideFullscreenLoading();
+        subManagerBusy = false;
+        await loadSubscriptionsPage(true);
+      }
+    }
+
+    async function refreshAllSubscriptions() {
+      if (!subManagerItems.length || subManagerBusy) return;
+      if (subManagerStatus.nodes_modified && !confirm('本地节点已修改，刷新将覆盖，继续？')) return;
+      subManagerBusy = true;
+      renderSubscriptionsPage();
+      showFullscreenLoading('全量刷新…', '正在拉取全部启用的订阅并重载节点');
+      try {
+        const response = await apiFetch('/api/subscription/refresh', {method:'POST'});
+        const result = await response.json();
+        showToast(`全量刷新完成，共 ${result.node_count ?? 0} 个节点`);
+        refresh();
+      } catch (e) {
+        showToast(e.message || '全量刷新失败', 'error');
+      } finally {
+        hideFullscreenLoading();
+        subManagerBusy = false;
+        await loadSubscriptionsPage(true);
+      }
+    }
+
+    function openSubscriptionDialog(item = null) {
+      subDialogEditingId = item && item.id ? item.id : null;
+      document.getElementById('subscriptionDialogTitle').textContent = subDialogEditingId ? '编辑订阅' : '新增订阅';
+      document.getElementById('subDialogName').value = item ? (item.name || '') : `订阅 ${subManagerItems.length + 1}`;
+      document.getElementById('subDialogURL').value = item ? (item.url || '') : '';
+      document.getElementById('subDialogInterval').innerHTML = subscriptionDurationOptions(item ? item.interval : '1h');
+      document.getElementById('subDialogTimeout').value = item && item.timeout && item.timeout !== '0s' ? item.timeout : '30s';
+      document.getElementById('subDialogEnabled').checked = item ? item.enabled !== false : true;
+      document.getElementById('subDialogAuto').checked = item ? item.auto_refresh !== false : true;
+      const error = document.getElementById('subDialogError');
+      error.hidden = true; error.textContent = '';
+      const dialog = document.getElementById('subscriptionDialog');
+      if (!dialog.open) dialog.showModal();
+      setTimeout(() => document.getElementById('subDialogName').focus(), 0);
+    }
+    function editSubscriptionItem(index) {
+      const item = subManagerItems[index];
+      if (item) openSubscriptionDialog(item);
+    }
+
+    async function saveSubscriptionDialog() {
+      const error = document.getElementById('subDialogError');
+      const fail = message => { error.textContent = message; error.hidden = false; return false; };
+      const name = document.getElementById('subDialogName').value.trim();
+      const urlValue = document.getElementById('subDialogURL').value.trim();
+      if (!name) return fail('请填写订阅名称');
+      if (!urlValue) return fail('请填写订阅地址');
+      const payload = {
+        name, url: urlValue,
+        enabled: document.getElementById('subDialogEnabled').checked,
+        auto_refresh: document.getElementById('subDialogAuto').checked,
+        interval: document.getElementById('subDialogInterval').value || '1h',
+        timeout: document.getElementById('subDialogTimeout').value.trim() || '30s',
+      };
+      const button = document.getElementById('subDialogSave');
+      if (button.disabled) return;
+      const original = button.textContent;
+      button.disabled = true; button.textContent = '保存中…';
+      error.hidden = true;
+      try {
+        if (subDialogEditingId) {
+          await apiFetch(`/api/subscriptions/${encodeURIComponent(subDialogEditingId)}`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+        } else {
+          payload.sort_order = subManagerItems.length;
+          await apiFetch('/api/subscriptions', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+        }
+        document.getElementById('subscriptionDialog').close();
+        showToast(subDialogEditingId ? '订阅已更新' : '订阅已添加');
+        await loadSubscriptionsPage(true);
+        refresh();
+      } catch (e) {
+        fail(e.message || '保存失败');
+      } finally {
+        button.disabled = false; button.textContent = original;
+      }
     }
 
     // Manage Nodes
@@ -2536,6 +2926,16 @@
     window.addEventListener('pagehide',clearGeneratedLink);
 
     // Settings
+    function durationSeconds(value) { return [...String(value || '').matchAll(/(\d+(?:\.\d+)?)(h|m|s)/g)].reduce((sum,m)=>sum+Number(m[1])*({h:3600,m:60,s:1}[m[2]]),0); }
+    function subscriptionDurationOptions(value) {
+      const options = ['10m','30m','1h','3h','6h','12h','24h'];
+      const matched = options.find(o => durationSeconds(o) === durationSeconds(value));
+      const selected = matched || (value || '1h');
+      let html = options.map(o => `<option value="${o}"${o === selected ? ' selected' : ''}>${o}</option>`).join('');
+      if (!matched && value) html += `<option value="${escapeHtml(value)}" selected>自定义 · ${escapeHtml(value)}</option>`;
+      return html;
+    }
+
     async function loadSettingsPage() {
       const epoch=authEpoch;
       settingsLoaded = false;
@@ -2596,22 +2996,6 @@
         document.getElementById('settingLogMaxAge').value = logCfg.max_age || 7;
         document.getElementById('settingLogCompress').checked = logCfg.compress || false;
         toggleLogFileSettings();
-        // Subscription
-        try {
-          const sr = await apiFetch('/api/subscription/config'); const sd = await sr.json();
-          if(epoch!==authEpoch || !authReady) return;
-          document.getElementById('settingSubEnabled').checked = sd.enabled || false;
-          const iv = sd.interval || '';
-          const sel = document.getElementById('settingSubInterval');
-          for (const opt of [...sel.options]) { if(opt.dataset.custom) opt.remove(); }
-          let matched=false;
-          const durationSeconds=value => [...String(value).matchAll(/(\d+(?:\.\d+)?)(h|m|s)/g)].reduce((sum,m)=>sum+Number(m[1])*({h:3600,m:60,s:1}[m[2]]),0);
-          for (const opt of sel.options) { if(durationSeconds(iv)>0 && durationSeconds(iv)===durationSeconds(opt.value)) { sel.value=opt.value; matched=true; break; } }
-          if (!matched && iv) { const opt=new Option(`自定义 · ${iv}`,iv); opt.dataset.custom='true'; sel.add(opt); sel.value=iv; }
-          else if (!matched) sel.value='1h';
-          document.getElementById('settingSubURLs').value = (sd.subscriptions || []).join('\n');
-          _savedSubSnapshot = JSON.stringify({urls: (sd.subscriptions || []).join('\n'), enabled: sd.enabled || false, interval: sel.value});
-        } catch(e){ throw new Error('订阅配置读取失败：' + e.message); }
         // Take core snapshot after all fields are populated
         _savedCoreSnapshot = _buildCoreSnapshot();
         settingsLoaded = true;
@@ -2670,22 +3054,16 @@
       const originalText = saveBtn.textContent;
       if(saveBtn.disabled) return;
 
-      // Build current snapshots for change detection
+      // Build current snapshot for change detection
       const currentCoreSnapshot = _buildCoreSnapshot();
-      const subURLs = document.getElementById('settingSubURLs').value.split('\n').map(s => s.trim()).filter(s => s);
-      const subEnabled = document.getElementById('settingSubEnabled').checked;
-      const subInterval = document.getElementById('settingSubInterval').value;
-      const currentSubSnapshot = JSON.stringify({urls: subURLs.join('\n'), enabled: subEnabled, interval: subInterval});
-
       const coreChanged = currentCoreSnapshot !== _savedCoreSnapshot;
-      const subChanged = currentSubSnapshot !== _savedSubSnapshot;
 
-      if (!coreChanged && !subChanged) {
+      if (!coreChanged) {
         showToast(coreReloadPending ? '设置已保存，请点击「重载核心」应用。' : '配置未变更'); return;
       }
 
       saveBtn.disabled=true;
-      // Save core settings if changed
+      // Save core settings
       if (coreChanged) {
         saveBtn.disabled = true; saveBtn.textContent = '保存中...'; saveBtn.style.opacity = '0.6';
         const p = {
@@ -2749,7 +3127,7 @@
             const password=document.getElementById('settingMgmtPassword').value;
             if(password) {
               invalidateAuth(); pendingReloadAfterLogin=true; coreReloadPending=true; document.getElementById('savedSettingsPending').hidden=false; showModal('loginOverlay');
-              showToast('管理密码已保存并立即生效，请重新登录后重载核心。'+(subChanged ? '订阅更改尚未保存。' : ''));
+              showToast('管理密码已保存并立即生效，请重新登录后重载核心。');
               saveBtn.disabled=false; saveBtn.textContent=originalText; saveBtn.style.opacity='1'; return;
             }
             await refreshAuthStatus(); authReady=true;
@@ -2758,32 +3136,15 @@
         _savedCoreSnapshot = currentCoreSnapshot;
       }
 
-      // Save subscription config if changed
-      if (subChanged) {
-        showFullscreenLoading('更新订阅中...', '正在拉取订阅并重载节点，请稍候');
-        const subPayload = { subscriptions: subURLs, enabled: subEnabled, interval: subInterval };
-        try {
-          const sr = await apiFetch('/api/subscription/config', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(subPayload)});
-          hideFullscreenLoading();
-          if(!sr.ok) { showToast('订阅配置保存失败', 'error'); saveBtn.disabled = false; saveBtn.textContent = originalText; saveBtn.style.opacity = '1'; return; }
-          const sd = await sr.json();
-          _savedSubSnapshot = currentSubSnapshot;
-          if (sd.refresh_error) {
-            showToast('订阅已保存，但刷新失败: ' + sd.refresh_error, 'error');
-          } else if (sd.node_count !== undefined) {
-            showToast('已保存，获取 ' + sd.node_count + ' 个节点');
-          } else {
-            showToast('设置已保存');
-          }
-        } catch(e){ hideFullscreenLoading(); showToast('订阅配置保存失败：' + e.message, 'error'); saveBtn.disabled = false; saveBtn.textContent = originalText; saveBtn.style.opacity = '1'; return; }
-      } else if (coreChanged) {
-        // Core changed but no sub change — trigger reload
+      // Apply the saved core settings.
+      if (coreChanged) {
         showFullscreenLoading('重载核心中...', '正在应用新配置');
         try {
           const rr = await apiFetch('/api/reload', {method:'POST'});
           hideFullscreenLoading();
-          if (rr.ok) { coreReloadPending=false; document.getElementById('savedSettingsPending').hidden=true; showToast('已保存并重载成功'); } else { showToast('已保存，重载失败', 'error'); }
-        } catch(e) { hideFullscreenLoading(); showToast('已保存，重载失败：' + e.message, 'error'); }
+          if (rr.ok) { coreReloadPending=false; document.getElementById('savedSettingsPending').hidden=true; showToast('已保存并重载成功'); }
+          else { coreReloadPending=true; document.getElementById('savedSettingsPending').hidden=false; showToast('已保存，重载失败，可点击「重载核心」重试', 'error'); }
+        } catch(e) { hideFullscreenLoading(); coreReloadPending=true; document.getElementById('savedSettingsPending').hidden=false; showToast('已保存，重载失败：' + e.message, 'error'); }
       }
       saveBtn.disabled = false; saveBtn.textContent = originalText; saveBtn.style.opacity = '1';
       refresh();

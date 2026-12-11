@@ -21,6 +21,8 @@ ls -la data/
 [ -f data/config.yaml ]  || echo "缺少 data/config.yaml"
 [ -d data/config.yaml ]   && echo "异常：data/config.yaml 是目录（见下文 'nodes.txt/config.yaml 变成了目录'）"
 [ -d data/nodes.txt ]    && echo "异常：data/nodes.txt 是目录（见下文 'nodes.txt/config.yaml 变成了目录'）"
+# 运行时 sidecar：存在即会持久化，缺失属正常
+ls -lh data/node_ports.json data/manual_blacklist.json data/subscription_status.json 2>/dev/null
 ```
 
 该检查会判断：
@@ -100,9 +102,21 @@ volumes:
 2. **检查文件修改时间**
 
 ```bash
-# 查看配置文件最后修改时间
+# 查看配置文件和运行时 sidecar 的最后修改时间
 ls -lh data/config.yaml data/nodes.txt
+ls -lh data/node_ports.json data/manual_blacklist.json data/subscription_status.json 2>/dev/null
 ```
+
+**运行时 sidecar 说明**：除 `config.yaml` / `nodes.txt` 外，以下文件也存放在配置目录，需保持目录可写并持久化：
+
+| 文件 | 作用 | 缺失时行为 |
+|---|---|---|
+| `node_ports.json` | multi-port/hybrid 模式下的稳定端口分配 | 自动重新分配端口 |
+| `manual_blacklist.json` | 管理面板的永久拉黑记录 | 视为无永久拉黑 |
+| `subscription_status.json` | 每个订阅的节点数与最近成功/错误历史 | 面板显示「尚未成功」，下次刷新重建 |
+| `<config>.ai-tokens.json` | AI 接入令牌 | 令牌失效，需要重建 |
+
+因此推荐始终映射整个目录（`-v ./data:/etc/easy_proxies`）；只映射 `config.yaml` 单文件不会保存这些 sidecar。
 
 3. **查看日志**
 

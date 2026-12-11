@@ -75,15 +75,128 @@ type contextualSubscriptionRefresher interface {
 	UpdateConfigAndRefreshContext(context.Context, []string, bool, time.Duration) error
 }
 
+// itemSubscriptionRefresher is an optional extension for per-subscription
+// management. Keeping it separate preserves existing refresher test doubles.
+type itemSubscriptionRefresher interface {
+	UpdateSubscriptionItems(items []config.SubscriptionEntry, refreshCfg config.SubscriptionRefreshConfig, refresh bool) error
+	RefreshURL(rawURL string) error
+}
+
+// multiSubscriptionRefresher refreshes a batch of sources in one cycle.
+// Implementations that only support RefreshURL fall back to sequential calls.
+type multiSubscriptionRefresher interface {
+	RefreshURLs(urls []string) error
+}
+
+// subscriptionItemDTO uses string durations so WebUI clients do not need to
+// interpret time.Duration's nanosecond JSON representation.
+type subscriptionItemDTO struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Enabled     bool   `json:"enabled"`
+	AutoRefresh bool   `json:"auto_refresh"`
+	Interval    string `json:"interval"`
+	Timeout     string `json:"timeout"`
+	SortOrder   int    `json:"sort_order"`
+}
+
+type subscriptionItemRequest struct {
+	ID          string `json:"id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	AutoRefresh *bool  `json:"auto_refresh,omitempty"`
+	Interval    string `json:"interval,omitempty"`
+	Timeout     string `json:"timeout,omitempty"`
+	SortOrder   *int   `json:"sort_order,omitempty"`
+}
+
+func toSubscriptionItemDTO(item config.SubscriptionEntry) subscriptionItemDTO {
+	return subscriptionItemDTO{
+		ID: item.ID, Name: item.Name, URL: item.URL, Enabled: item.Enabled,
+		AutoRefresh: item.AutoRefresh, Interval: item.Interval.String(),
+		Timeout: item.Timeout.String(), SortOrder: item.SortOrder,
+	}
+}
+
+func subscriptionItemDTOs(items []config.SubscriptionEntry) []subscriptionItemDTO {
+	out := make([]subscriptionItemDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, toSubscriptionItemDTO(item))
+	}
+	return out
+}
+
+// parseSubscriptionItemRequest validates client input and applies defaults.
+func parseSubscriptionItemRequest(req subscriptionItemRequest, index int, defaults config.SubscriptionEntry) (config.SubscriptionEntry, error) {
+	item := config.SubscriptionEntry{
+		ID: strings.TrimSpace(req.ID), Name: strings.TrimSpace(req.Name), URL: strings.TrimSpace(req.URL),
+		Enabled: defaults.Enabled, AutoRefresh: defaults.AutoRefresh,
+		Interval: defaults.Interval, Timeout: defaults.Timeout, SortOrder: index,
+	}
+	if req.Enabled != nil {
+		item.Enabled = *req.Enabled
+	}
+	if req.AutoRefresh != nil {
+		item.AutoRefresh = *req.AutoRefresh
+	}
+	if req.SortOrder != nil {
+		item.SortOrder = *req.SortOrder
+	}
+	if req.Interval != "" {
+		parsed, err := time.ParseDuration(req.Interval)
+		if err != nil || parsed <= 0 {
+			return item, errors.New("interval 须为有效的时间间隔")
+		}
+		item.Interval = parsed
+	}
+	if req.Timeout != "" {
+		parsed, err := time.ParseDuration(req.Timeout)
+		if err != nil || parsed <= 0 {
+			return item, errors.New("timeout 须为有效的时间间隔")
+		}
+		item.Timeout = parsed
+	}
+	if item.Name == "" {
+		item.Name = fmt.Sprintf("订阅 %d", index+1)
+	}
+	parsedURL, err := url.Parse(item.URL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
+		return item, errors.New("订阅地址须为有效的 HTTP 或 HTTPS URL")
+	}
+	return item, nil
+}
+
+// SubscriptionItemStatus is the per-subscription scheduling snapshot.
+type SubscriptionItemStatus struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	URL          string    `json:"url"`
+	Enabled      bool      `json:"enabled"`
+	AutoRefresh  bool      `json:"auto_refresh"`
+	Interval     string    `json:"interval"`
+	LastRefresh  time.Time `json:"last_refresh"`
+	NextRefresh  time.Time `json:"next_refresh"`
+	LastAttempt  time.Time `json:"last_attempt"`
+	LastSuccess  time.Time `json:"last_success"`
+	LastError    string    `json:"last_error,omitempty"`
+	NodeCount    int       `json:"node_count"`
+	IsRefreshing bool      `json:"is_refreshing"`
+}
+
 // SubscriptionStatus represents subscription refresh status.
 type SubscriptionStatus struct {
-	LastRefresh   time.Time `json:"last_refresh"`
-	NextRefresh   time.Time `json:"next_refresh"`
-	NodeCount     int       `json:"node_count"`
-	LastError     string    `json:"last_error,omitempty"`
-	RefreshCount  int       `json:"refresh_count"`
-	IsRefreshing  bool      `json:"is_refreshing"`
-	NodesModified bool      `json:"nodes_modified"` // True if nodes.txt was modified since last refresh
+	LastRefresh   time.Time                `json:"last_refresh"`
+	NextRefresh   time.Time                `json:"next_refresh"`
+	NodeCount     int                      `json:"node_count"`
+	LastError     string                   `json:"last_error,omitempty"`
+	RefreshCount  int                      `json:"refresh_count"`
+	IsRefreshing  bool                     `json:"is_refreshing"`
+	NodesModified bool                     `json:"nodes_modified"` // True if nodes.txt was modified since last refresh
+	Enabled       bool                     `json:"enabled"`
+	AutoRefresh   bool                     `json:"auto_refresh"` // Global timed-refresh switch
+	Items         []SubscriptionItemStatus `json:"items,omitempty"`
 }
 
 // Server exposes HTTP endpoints for monitoring.
@@ -157,12 +270,17 @@ func NewServer(cfg Config, mgr *Manager, logger *log.Logger) *Server {
 	mux.HandleFunc("/api/nodes/config", s.withAuth(s.handleConfigNodes))
 	mux.HandleFunc("/api/nodes/config/", s.withAuth(s.handleConfigNodeItem))
 	mux.HandleFunc("/api/nodes/probe-all", s.withAuth(s.handleProbeAll))
+	mux.HandleFunc("/api/nodes/batch-blacklist", s.withAuth(s.handleBatchBlacklist))
+	mux.HandleFunc("/api/nodes/batch-release", s.withAuth(s.handleBatchRelease))
 	mux.HandleFunc("/api/nodes/", s.withAuth(s.handleNodeAction))
 	mux.HandleFunc("/api/debug", s.withAuth(s.handleDebug))
 	mux.HandleFunc("/api/export", s.withAuth(s.handleExport))
 	mux.HandleFunc("/api/subscription/status", s.withAuth(s.handleSubscriptionStatus))
 	mux.HandleFunc("/api/subscription/refresh", s.withAuth(s.handleSubscriptionRefresh))
+	mux.HandleFunc("/api/subscription/auto-refresh", s.withAuth(s.handleSubscriptionAutoRefresh))
 	mux.HandleFunc("/api/subscription/config", s.withAuth(s.handleSubscriptionConfig))
+	mux.HandleFunc("/api/subscriptions", s.withAuth(s.handleSubscriptions))
+	mux.HandleFunc("/api/subscriptions/", s.withAuth(s.handleSubscriptionItem))
 	mux.HandleFunc("/api/reload", s.withAuth(s.handleReload))
 	mux.HandleFunc("/api/traffic", s.withAuth(s.handleTraffic))
 	mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
@@ -417,6 +535,41 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type blacklistOptions struct {
+	Duration  string `json:"duration"`
+	Permanent *bool  `json:"permanent"`
+}
+
+// parseBlacklistOptions resolves the optional duration/permanent flags. A ban
+// is permanent by default; an explicit duration keeps the legacy timed behaviour.
+func parseBlacklistOptions(w http.ResponseWriter, opts blacklistOptions) (time.Duration, bool, bool) {
+	duration := 24 * time.Hour
+	permanent := true
+	if opts.Duration != "" {
+		parsed, err := time.ParseDuration(opts.Duration)
+		if err != nil || parsed <= 0 {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "duration 须为正数时间间隔"})
+			return 0, false, false
+		}
+		duration, permanent = parsed, false
+	}
+	if opts.Permanent != nil {
+		permanent = *opts.Permanent
+	}
+	return duration, permanent, true
+}
+
+func decodeBlacklistRequest(w http.ResponseWriter, r *http.Request) (time.Duration, bool, bool) {
+	var opts blacklistOptions
+	if r.ContentLength != 0 {
+		if err := decodeManagementJSON(w, r, 4096, &opts); err != nil {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return 0, false, false
+		}
+	}
+	return parseBlacklistOptions(w, opts)
+}
+
 func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/nodes/"), "/")
 	if len(parts) < 1 {
@@ -465,31 +618,119 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		var req struct {
-			Duration string `json:"duration"` // e.g. "1h", "24h", "30m"
-		}
-		if r.ContentLength != 0 {
-			if err := decodeManagementJSON(w, r, 4096, &req); err != nil {
-				writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
-				return
-			}
-		}
-		if req.Duration == "" {
-			req.Duration = "24h"
-		}
-		duration, err := time.ParseDuration(req.Duration)
-		if err != nil || duration <= 0 {
-			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "duration 须为正数时间间隔"})
+		duration, permanent, ok := decodeBlacklistRequest(w, r)
+		if !ok {
 			return
 		}
-		if err := s.mgr.ManualBlacklist(tag, duration); err != nil {
+		if err := s.mgr.ManualBlacklist(tag, duration, permanent); err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"message": fmt.Sprintf("已拉黑 %s", duration)})
+		if permanent {
+			writeJSON(w, map[string]any{"message": "已永久拉黑", "permanent": true})
+		} else {
+			writeJSON(w, map[string]any{"message": fmt.Sprintf("已拉黑 %s", duration), "permanent": false})
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// resolveNodeTags validates a caller-supplied tag list against live nodes.
+func (s *Server) resolveNodeTags(w http.ResponseWriter, tags []string) ([]string, bool) {
+	known := make(map[string]struct{})
+	for _, snapshot := range s.mgr.Snapshot() {
+		known[snapshot.Tag] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(tags))
+	valid := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" {
+			continue
+		}
+		if _, ok := known[tag]; !ok {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("节点不存在: %s", tag)})
+			return nil, false
+		}
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		valid = append(valid, tag)
+	}
+	if len(valid) == 0 {
+		writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "请至少选择一个节点"})
+		return nil, false
+	}
+	return valid, true
+}
+
+// handleBatchBlacklist applies the same permanent/timed policy to many nodes.
+func (s *Server) handleBatchBlacklist(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Tags []string `json:"tags"`
+		blacklistOptions
+	}
+	if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	tags, ok := s.resolveNodeTags(w, req.Tags)
+	if !ok {
+		return
+	}
+	duration, permanent, ok := parseBlacklistOptions(w, req.blacklistOptions)
+	if !ok {
+		return
+	}
+	failed := make([]string, 0)
+	for _, tag := range tags {
+		if err := s.mgr.ManualBlacklist(tag, duration, permanent); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", tag, err))
+		}
+	}
+	if len(failed) > 0 {
+		writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": strings.Join(failed, "; "), "count": len(tags) - len(failed)})
+		return
+	}
+	writeJSON(w, map[string]any{"count": len(tags), "permanent": permanent})
+}
+
+// handleBatchRelease restores all selected nodes at once.
+func (s *Server) handleBatchRelease(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Tags []string `json:"tags"`
+	}
+	if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	tags, ok := s.resolveNodeTags(w, req.Tags)
+	if !ok {
+		return
+	}
+	failed := make([]string, 0)
+	for _, tag := range tags {
+		if err := s.mgr.Release(tag); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", tag, err))
+		}
+	}
+	if len(failed) > 0 {
+		writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": strings.Join(failed, "; "), "count": len(tags) - len(failed)})
+		return
+	}
+	writeJSON(w, map[string]any{"count": len(tags)})
 }
 
 // handleProbeAll probes all nodes in batches and returns results via SSE
@@ -1318,7 +1559,8 @@ func (s *Server) handleSubscriptionStatus(w http.ResponseWriter, r *http.Request
 
 	status := refresher.Status()
 	writeJSON(w, map[string]any{
-		"enabled":        true,
+		"enabled":        status.Enabled,
+		"auto_refresh":   status.AutoRefresh,
 		"last_refresh":   status.LastRefresh,
 		"next_refresh":   status.NextRefresh,
 		"node_count":     status.NodeCount,
@@ -1326,6 +1568,7 @@ func (s *Server) handleSubscriptionStatus(w http.ResponseWriter, r *http.Request
 		"refresh_count":  status.RefreshCount,
 		"is_refreshing":  status.IsRefreshing,
 		"nodes_modified": status.NodesModified,
+		"items":          status.Items,
 	})
 }
 
@@ -1367,37 +1610,107 @@ func (s *Server) handleSubscriptionRefresh(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// handleSubscriptionAutoRefresh toggles the global timed-refresh switch. It
+// never fetches nodes: per-source enabled/auto-refresh state decides what runs.
+func (s *Server) handleSubscriptionAutoRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	refresher := s.subscriptionRefresher()
+	if refresher == nil {
+		writeStatusJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "订阅刷新未启用"})
+		return
+	}
+	var input struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeManagementJSON(w, r, 1<<20, &input); err != nil || input.Enabled == nil {
+		writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "enabled 字段必填"})
+		return
+	}
+
+	unlock := func() {}
+	if locker, ok := s.nodeManager().(settingsLocker); ok {
+		unlock = locker.LockSettings()
+	}
+	s.cfgMu.Lock()
+	if s.cfgSrc == nil {
+		s.cfgMu.Unlock()
+		unlock()
+		writeStatusJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "配置存储未初始化"})
+		return
+	}
+	candidate := s.cfgSrc.SettingsSnapshot()
+	candidate.SubscriptionRefresh = s.cfgSrc.SubscriptionRefresh
+	candidate.SubscriptionRefresh.Enabled = *input.Enabled
+	if err := candidate.SaveSubscriptionSettings(); err != nil {
+		s.cfgMu.Unlock()
+		unlock()
+		writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("保存配置失败: %v", err)})
+		return
+	}
+	s.cfgSrc.SubscriptionRefresh = candidate.SubscriptionRefresh
+	items := append([]config.SubscriptionEntry(nil), s.cfgSrc.SubscriptionItems...)
+	urls := append([]string(nil), s.cfgSrc.Subscriptions...)
+	s.cfgMu.Unlock()
+	unlock()
+
+	if itemRefresher, ok := refresher.(itemSubscriptionRefresher); ok {
+		if err := itemRefresher.UpdateSubscriptionItems(items, candidate.SubscriptionRefresh, false); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+	} else {
+		refresher.UpdateConfig(urls, *input.Enabled, candidate.SubscriptionRefresh.Interval)
+	}
+	writeJSON(w, map[string]any{"enabled": *input.Enabled, "message": "定时更新设置已更新"})
+}
+
 // handleSubscriptionConfig handles GET/PUT for subscription configuration.
 func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request) {
 	refresher := s.subscriptionRefresher()
 	switch r.Method {
 	case http.MethodGet:
+		items := s.currentSubscriptionItems()
+		if len(items) == 0 {
+			items = s.legacySubscriptionItems()
+		}
 		s.cfgMu.RLock()
 		var urls []string
 		var enabled bool
-		var interval string
+		var interval, timeout string
 		if s.cfgSrc != nil {
 			urls = append([]string(nil), s.cfgSrc.Subscriptions...)
 			enabled = s.cfgSrc.SubscriptionRefresh.Enabled
 			interval = s.cfgSrc.SubscriptionRefresh.Interval.String()
+			timeout = s.cfgSrc.SubscriptionRefresh.Timeout.String()
 		}
 		s.cfgMu.RUnlock()
 		writeJSON(w, map[string]any{
 			"subscriptions": urls,
 			"enabled":       enabled,
 			"interval":      interval,
+			"timeout":       timeout,
+			"items":         subscriptionItemDTOs(items),
 		})
 
 	case http.MethodPut:
 		var req struct {
-			Subscriptions []string `json:"subscriptions"`
-			Enabled       bool     `json:"enabled"`
-			Interval      string   `json:"interval"` // e.g. "1h", "30m"
+			Subscriptions []string                   `json:"subscriptions"`
+			Enabled       bool                       `json:"enabled"`
+			Interval      string                     `json:"interval"` // e.g. "1h", "30m"
+			Timeout       string                     `json:"timeout,omitempty"`
+			Items         *[]subscriptionItemRequest `json:"items,omitempty"`
 		}
 		if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			writeJSON(w, map[string]any{"error": "请求格式错误"})
 			return
+		}
+		previousItems := s.currentSubscriptionItems()
+		if len(previousItems) == 0 {
+			previousItems = s.legacySubscriptionItems()
 		}
 
 		interval := time.Hour
@@ -1427,6 +1740,52 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 			}
 		}
 
+		// Structured items are authoritative when supplied. The URL-only form
+		// remains supported and reuses per-item settings for matching URLs.
+		defaults := s.subscriptionDefaults()
+		defaults.Interval = interval
+		var items []config.SubscriptionEntry
+		if req.Items != nil {
+			for i, raw := range *req.Items {
+				item, err := parseSubscriptionItemRequest(raw, i, defaults)
+				if err != nil {
+					writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if item.ID == "" {
+					item.ID = fmt.Sprintf("sub-%d", i+1)
+				}
+				items = append(items, item)
+			}
+		} else {
+			existing := s.currentSubscriptionItems()
+			if len(existing) == 0 {
+				existing = s.legacySubscriptionItems()
+			}
+			byURL := make(map[string]config.SubscriptionEntry, len(existing))
+			for _, item := range existing {
+				byURL[item.URL] = item
+			}
+			for i, rawURL := range cleanURLs {
+				base, ok := byURL[rawURL]
+				if !ok {
+					base = defaults
+				}
+				if base.ID == "" {
+					base.ID = fmt.Sprintf("sub-%d", i+1)
+				}
+				if base.Name == "" {
+					base.Name = fmt.Sprintf("订阅 %d", i+1)
+				}
+				base.URL = rawURL
+				if base.Interval <= 0 {
+					base.Interval = interval
+				}
+				base.SortOrder = i
+				items = append(items, base)
+			}
+		}
+
 		// Stage and save only subscription-owned fields. Save failures must not
 		// alter runtime state or overwrite concurrent settings/node changes.
 		unlock := func() {}
@@ -1442,9 +1801,18 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 		}
 		candidate := s.cfgSrc.SettingsSnapshot()
 		candidate.Subscriptions = cleanURLs
+		candidate.SubscriptionItems = append([]config.SubscriptionEntry(nil), items...)
 		candidate.SubscriptionRefresh = s.cfgSrc.SubscriptionRefresh
 		candidate.SubscriptionRefresh.Enabled = req.Enabled
 		candidate.SubscriptionRefresh.Interval = interval
+		if timeout, err := time.ParseDuration(req.Timeout); err == nil && timeout > 0 {
+			candidate.SubscriptionRefresh.Timeout = timeout
+		} else if req.Timeout != "" {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "timeout 须为有效的时间间隔"})
+			s.cfgMu.Unlock()
+			unlock()
+			return
+		}
 		if err := candidate.SaveSubscriptionSettings(); err != nil {
 			s.cfgMu.Unlock()
 			unlock()
@@ -1452,6 +1820,7 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 			return
 		}
 		s.cfgSrc.Subscriptions = append([]string(nil), candidate.Subscriptions...)
+		s.cfgSrc.SubscriptionItems = append([]config.SubscriptionEntry(nil), candidate.SubscriptionItems...)
 		s.cfgSrc.SubscriptionRefresh = candidate.SubscriptionRefresh
 		s.cfgMu.Unlock()
 		unlock() // Refresh may invoke reload, which requires the same manager lock.
@@ -1459,7 +1828,26 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 		// Hot-reload subscription manager and wait for refresh to complete
 		if refresher != nil {
 			var refreshErr error
-			if contextual, ok := contextualRefresher(refresher); ok {
+			if itemRefresher, ok := refresher.(itemSubscriptionRefresher); ok {
+				added, removed := subscriptionNodeDiff(previousItems, items)
+				switch {
+				case removed:
+					// Dropped or disabled sources need a full reconcile so
+					// their nodes leave the runtime.
+					refreshErr = itemRefresher.UpdateSubscriptionItems(items, candidate.SubscriptionRefresh, true)
+				case len(added) > 0:
+					// Pure additions fetch only the new sources.
+					if err := itemRefresher.UpdateSubscriptionItems(items, candidate.SubscriptionRefresh, false); err != nil {
+						refreshErr = err
+					} else {
+						refreshErr = s.refreshSubscriptionURLs(added)
+					}
+				default:
+					// Metadata-only change (name, interval, auto-refresh):
+					// publish it without touching node state.
+					refreshErr = itemRefresher.UpdateSubscriptionItems(items, candidate.SubscriptionRefresh, false)
+				}
+			} else if contextual, ok := contextualRefresher(refresher); ok {
 				refreshErr = contextual.UpdateConfigAndRefreshContext(r.Context(), cleanURLs, req.Enabled, interval)
 			} else {
 				refreshErr = refresher.UpdateConfigAndRefresh(cleanURLs, req.Enabled, interval)
@@ -1486,8 +1874,364 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 			"subscriptions": cleanURLs,
 			"enabled":       req.Enabled,
 			"interval":      interval.String(),
+			"items":         subscriptionItemDTOs(items),
 			"node_count":    status.NodeCount,
 		})
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) currentSubscriptionItems() []config.SubscriptionEntry {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfgSrc == nil {
+		return nil
+	}
+	return append([]config.SubscriptionEntry(nil), s.cfgSrc.SubscriptionItems...)
+}
+
+// legacySubscriptionItems materializes entries for configs written before the
+// structured subscription list existed.
+func (s *Server) legacySubscriptionItems() []config.SubscriptionEntry {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfgSrc == nil {
+		return nil
+	}
+	items := make([]config.SubscriptionEntry, 0, len(s.cfgSrc.Subscriptions))
+	for i, rawURL := range s.cfgSrc.Subscriptions {
+		items = append(items, config.SubscriptionEntry{
+			ID: fmt.Sprintf("sub-%d", i+1), Name: fmt.Sprintf("订阅 %d", i+1), URL: rawURL,
+			Enabled: true, AutoRefresh: s.cfgSrc.SubscriptionRefresh.Enabled,
+			Interval: s.cfgSrc.SubscriptionRefresh.Interval, Timeout: s.cfgSrc.SubscriptionRefresh.Timeout,
+			SortOrder: i,
+		})
+	}
+	return items
+}
+
+// applySubscriptionItems persists structured subscriptions and publishes them
+// to the refresh worker while preserving concurrent settings/node edits.
+func (s *Server) applySubscriptionItems(items []config.SubscriptionEntry, refresh bool) error {
+	unlock := func() {}
+	if locker, ok := s.nodeManager().(settingsLocker); ok {
+		unlock = locker.LockSettings()
+	}
+	s.cfgMu.Lock()
+	if s.cfgSrc == nil {
+		s.cfgMu.Unlock()
+		unlock()
+		return errors.New("配置存储未初始化")
+	}
+	candidate := s.cfgSrc.SettingsSnapshot()
+	candidate.Subscriptions = make([]string, 0, len(items))
+	for _, item := range items {
+		candidate.Subscriptions = append(candidate.Subscriptions, item.URL)
+	}
+	candidate.SubscriptionItems = append([]config.SubscriptionEntry(nil), items...)
+	candidate.SubscriptionRefresh = s.cfgSrc.SubscriptionRefresh
+	if err := candidate.SaveSubscriptionSettings(); err != nil {
+		s.cfgMu.Unlock()
+		unlock()
+		return fmt.Errorf("保存订阅配置失败: %w", err)
+	}
+	s.cfgSrc.Subscriptions = candidate.Subscriptions
+	s.cfgSrc.SubscriptionItems = candidate.SubscriptionItems
+	s.cfgMu.Unlock()
+	unlock()
+
+	if refresher, ok := s.subscriptionRefresher().(itemSubscriptionRefresher); ok {
+		// Always publish the edited item list, even when no refresh is wanted,
+		// so toggling only per-source settings takes effect immediately.
+		return refresher.UpdateSubscriptionItems(items, candidate.SubscriptionRefresh, refresh)
+	}
+	return nil
+}
+
+// applySubscriptionItemsTargeted persists the item list and, when refreshURL
+// is set, fetches only that source. Adding or editing one subscription must
+// not re-download every other configured source.
+func (s *Server) applySubscriptionItemsTargeted(items []config.SubscriptionEntry, refreshURL string) error {
+	if err := s.applySubscriptionItems(items, false); err != nil {
+		return err
+	}
+	if refreshURL == "" {
+		return nil
+	}
+	return s.refreshSubscriptionURLs([]string{refreshURL})
+}
+
+// refreshSubscriptionURLs fetches the given sources. Managers that support
+// batch refresh do it in one cycle; simpler refreshers fall back to one call
+// per source.
+func (s *Server) refreshSubscriptionURLs(urls []string) error {
+	refresher := s.subscriptionRefresher()
+	if len(urls) == 0 || refresher == nil {
+		return nil
+	}
+	item, ok := refresher.(itemSubscriptionRefresher)
+	if !ok {
+		return nil
+	}
+	if multi, ok := refresher.(multiSubscriptionRefresher); ok {
+		return multi.RefreshURLs(urls)
+	}
+	for _, rawURL := range urls {
+		if err := item.RefreshURL(rawURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// subscriptionNodeDiff reports which enabled URLs are new and whether a
+// previously enabled source was removed or disabled. Removal needs a full
+// reconcile; pure additions can refresh only the new sources.
+func subscriptionNodeDiff(previous, next []config.SubscriptionEntry) (added []string, removed bool) {
+	prevEnabled := make(map[string]bool, len(previous))
+	for _, item := range previous {
+		prevEnabled[item.URL] = item.Enabled
+	}
+	nextEnabled := make(map[string]bool, len(next))
+	for _, item := range next {
+		nextEnabled[item.URL] = item.Enabled
+		if !item.Enabled {
+			continue
+		}
+		if enabled, ok := prevEnabled[item.URL]; !ok || !enabled {
+			added = append(added, item.URL)
+		}
+	}
+	for _, item := range previous {
+		if !item.Enabled {
+			continue
+		}
+		if !nextEnabled[item.URL] {
+			return added, true
+		}
+	}
+	return added, false
+}
+
+func (s *Server) subscriptionDefaults() config.SubscriptionEntry {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	defaults := config.SubscriptionEntry{Enabled: true, AutoRefresh: true, Interval: time.Hour, Timeout: 30 * time.Second}
+	if s.cfgSrc != nil {
+		if s.cfgSrc.SubscriptionRefresh.Interval > 0 {
+			defaults.Interval = s.cfgSrc.SubscriptionRefresh.Interval
+		}
+		if s.cfgSrc.SubscriptionRefresh.Timeout > 0 {
+			defaults.Timeout = s.cfgSrc.SubscriptionRefresh.Timeout
+		}
+	}
+	return defaults
+}
+
+// handleSubscriptions implements GET/POST /api/subscriptions.
+func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		items := s.currentSubscriptionItems()
+		if len(items) == 0 {
+			items = s.legacySubscriptionItems()
+		}
+		writeJSON(w, map[string]any{"subscriptions": subscriptionItemDTOs(items)})
+	case http.MethodPost:
+		var req subscriptionItemRequest
+		if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		items := s.currentSubscriptionItems()
+		if len(items) == 0 {
+			items = s.legacySubscriptionItems()
+		}
+		item, err := parseSubscriptionItemRequest(req, len(items), s.subscriptionDefaults())
+		if err != nil {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if item.ID == "" {
+			item.ID = fmt.Sprintf("sub-%d", len(items)+1)
+		}
+		for _, existing := range items {
+			if existing.ID == item.ID {
+				writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "订阅 ID 已存在"})
+				return
+			}
+		}
+		items = append(items, item)
+		refreshURL := ""
+		if item.Enabled {
+			refreshURL = item.URL
+		}
+		if err := s.applySubscriptionItemsTargeted(items, refreshURL); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, toSubscriptionItemDTO(item))
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// handleSubscriptionItem implements /api/subscriptions/{id}[/action].
+func (s *Server) handleSubscriptionItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/subscriptions/"), "/")
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if id == "" {
+		writeStatusJSON(w, http.StatusNotFound, map[string]any{"error": "订阅不存在"})
+		return
+	}
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+	items := s.currentSubscriptionItems()
+	if len(items) == 0 {
+		items = s.legacySubscriptionItems()
+	}
+	index := -1
+	for i := range items {
+		if items[i].ID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		writeStatusJSON(w, http.StatusNotFound, map[string]any{"error": "订阅不存在"})
+		return
+	}
+
+	switch {
+	case action == "enabled" || action == "auto-refresh":
+		if r.Method != http.MethodPatch {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var input struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeManagementJSON(w, r, 1<<20, &input); err != nil || input.Enabled == nil {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "enabled 字段必填"})
+			return
+		}
+		if action == "enabled" {
+			items[index].Enabled = *input.Enabled
+		} else {
+			items[index].AutoRefresh = *input.Enabled
+		}
+		var applyErr error
+		switch {
+		case action == "auto-refresh":
+			// A schedule toggle never needs new nodes.
+			applyErr = s.applySubscriptionItems(items, false)
+		case items[index].Enabled:
+			// Enabling fetches only the newly active source.
+			applyErr = s.applySubscriptionItemsTargeted(items, items[index].URL)
+		default:
+			// Disabling must drop that source's nodes, which requires
+			// reconciling the remaining enabled sources.
+			applyErr = s.applySubscriptionItems(items, true)
+		}
+		if applyErr != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": applyErr.Error()})
+			return
+		}
+		writeJSON(w, toSubscriptionItemDTO(items[index]))
+
+	case action == "activate":
+		// Exclusive activation: keep exactly one source contributing nodes.
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		changed := false
+		for i := range items {
+			want := items[i].ID == id
+			if items[i].Enabled != want {
+				items[i].Enabled = want
+				changed = true
+			}
+		}
+		if !changed {
+			writeJSON(w, map[string]any{"message": "该订阅已是唯一启用的订阅", "name": items[index].Name})
+			return
+		}
+		// Only the activated source is enabled, so refreshing it alone both
+		// fetches its nodes and drops the previously enabled sources.
+		if err := s.applySubscriptionItemsTargeted(items, items[index].URL); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"message": "已独占启用", "name": items[index].Name})
+
+	case action == "refresh":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		refresher, ok := s.subscriptionRefresher().(itemSubscriptionRefresher)
+		if !ok {
+			writeStatusJSON(w, http.StatusNotImplemented, map[string]any{"error": "单订阅刷新不可用"})
+			return
+		}
+		if err := refresher.RefreshURL(items[index].URL); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"message": "刷新成功", "name": items[index].Name})
+
+	case action == "" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
+		var req subscriptionItemRequest
+		if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		updated, err := parseSubscriptionItemRequest(req, index, items[index])
+		if err != nil {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if req.ID != "" && req.ID != id {
+			for i, existing := range items {
+				if i != index && existing.ID == req.ID {
+					writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "订阅 ID 已存在"})
+					return
+				}
+			}
+			updated.ID = req.ID
+		} else {
+			updated.ID = id
+		}
+		items[index] = updated
+		refreshURL := ""
+		if updated.Enabled {
+			refreshURL = updated.URL
+		}
+		if err := s.applySubscriptionItemsTargeted(items, refreshURL); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, toSubscriptionItemDTO(updated))
+
+	case action == "" && r.Method == http.MethodGet:
+		writeJSON(w, toSubscriptionItemDTO(items[index]))
+
+	case action == "" && r.Method == http.MethodDelete:
+		items = append(items[:index], items[index+1:]...)
+		if err := s.applySubscriptionItems(items, true); err != nil {
+			writeStatusJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"message": "订阅已删除"})
 
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)

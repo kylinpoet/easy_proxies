@@ -81,8 +81,7 @@ test('HTTP 200 busy SSE surfaces the backend reason and clears probe loading',as
 
 test('disabled GeoIP zero interval loads a valid default without blocking settings saves',async()=>{
  const f=await fixture();let interval='0s';
- f.element('settingSubInterval').options=[{value:'1h',dataset:{}},{value:'12h',dataset:{}}];
- f.context.fetch=async(path)=>new Response(JSON.stringify(path==='/api/settings'?{pool:{mode:'sequential'},geoip:{enabled:false,auto_update_interval:interval}}:{enabled:false,interval:'12h',subscriptions:[]}));
+ f.context.fetch=async()=>new Response(JSON.stringify({pool:{mode:'sequential'},geoip:{enabled:false,auto_update_interval:interval}}));
  await f.run('loadSettingsPage()');assert.equal(f.run('settingsLoaded'),true);assert.equal(f.element('settingGeoIPUpdateInterval').value,'24h');
  interval='6h';await f.run('loadSettingsPage()');assert.equal(f.element('settingGeoIPUpdateInterval').value,'6h');
 });
@@ -95,6 +94,27 @@ const aiInfoFixture=()=>({mcp_path:'/mcp',api_base:'/api/v1',openapi_path:'/api/
 const issuedToken=()=>({id:'token-1',name:'Desktop client',scopes:['read'],token:'ep_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',created_at:'2026-12-01T10:00:00Z',expires_at:'2026-12-31T10:00:00Z'});
 const jsonResponse=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('subscription manager renders per-source state, errors and actions',async()=>{
+ const f=await fixture();
+ f.context.subData={subscriptions:[
+  {id:'a',name:'主力',url:'https://a.example/sub',enabled:true,auto_refresh:true,interval:'1h0m0s',timeout:'30s'},
+  {id:'b',name:'备用',url:'https://b.example/sub',enabled:false,auto_refresh:false,interval:'6h0m0s',timeout:'20s'}]};
+ f.context.statusData={enabled:true,auto_refresh:true,node_count:5,items:[
+  {id:'a',name:'主力',url:'https://a.example/sub',enabled:true,auto_refresh:true,node_count:5,last_success:'2026-12-01T10:00:00Z',last_attempt:'2026-12-01T10:00:00Z'},
+  {id:'b',name:'备用',url:'https://b.example/sub',enabled:false,auto_refresh:false,node_count:0,last_error:'provider down'}]};
+ f.context.fetch=async path=>path==='/api/subscriptions'?jsonResponse(f.context.subData):path==='/api/subscription/status'?jsonResponse(f.context.statusData):jsonResponse({});
+ f.run('authReady=true');
+ await f.run('loadSubscriptionsPage()');
+ const list=f.element('subscriptionCardList').innerHTML;
+ assert.match(list,/主力/);assert.match(list,/5 节点/);assert.match(list,/独占运行/);
+ assert.match(list,/已禁用自动刷新/);assert.match(list,/错误：provider down/);
+ assert.match(list,/尚未成功/);assert.match(list,/独占启用/);assert.match(list,/删除/);
+ assert.equal(f.element('subStatTotal').textContent,2);
+ assert.equal(f.element('subStatEnabled').textContent,1);
+ assert.equal(f.element('subStatErrors').textContent,1);
+ assert.match(f.element('subAutoRefreshBadge').textContent,/已开启/);
+});
 async function aiFixture() {
  const f=await fixture();f.context.infoFixture=aiInfoFixture();f.context.showToast=()=>{};
  f.run('clearAIConnection(); aiInfo=infoFixture; renderAIInfo()');f.element('aiTokenName').value='Desktop client';

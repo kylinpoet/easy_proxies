@@ -15,7 +15,8 @@
 - **Multiple node sources**: inline config, `nodes.txt` file, or subscription URLs (Base64, plain text, Clash YAML)
 - **Subscription auto-refresh with hot-reload**: periodically fetches subscription updates and reloads without restart
 - **Stable per-node ports**: in `multi-port`/`hybrid` mode each node keeps the same local port across subscription refreshes and restarts (persisted to `node_ports.json`)
-- **WebUI dashboard**: real-time node status, traffic charts, diagnostics, log console, and common runtime/subscription settings
+- **WebUI dashboard**: real-time node status, traffic charts, diagnostics, log console, and common runtime settings
+- **Subscription management page**: global auto-refresh master switch; per-subscription enable/disable, auto-refresh toggle, single refresh, exclusive activation, and delete, with node counts, last attempt/success times and last error; add subscriptions and refresh all. Subscription configuration lives only on this page, not in system settings.
 - **Management API**: RESTful endpoints for node CRUD, probing, blacklisting, subscription management, and config reload
 - **Configurable DNS resolver** with fallback servers and IPv4/IPv6 strategy control
 - **Log rotation**: size-based rotation with configurable backup count, age, and compression
@@ -412,9 +413,18 @@ subscription_refresh:
   interval: 1h
   timeout: 30s
   fetch_concurrency: 16
+
+subscription_items:
+  - id: main
+    name: "Primary"
+    url: "https://provider.example/api?token=xxx"
+    enabled: true
+    auto_refresh: true
+    interval: 1h
+    timeout: 30s
 ```
 
-Supports Base64, plain text, and Clash YAML formats. When subscriptions are configured, fetched nodes are written to `nodes_file`. Subscription changes trigger automatic hot-reload without restart.
+Supports Base64, plain text, and Clash YAML formats. When subscriptions are configured, fetched nodes are written to `nodes_file`. Subscription changes trigger automatic hot-reload without restart. The **Subscriptions** tab manages each source independently (enable/disable, per-source auto-refresh, refresh, exclusive activation, delete, add, refresh-all) and shows per-source node count, last success/attempt time and last error. Adding or editing a source fetches only that source; disabling or deleting one reconciles the remaining sources. `subscription_status.json` next to `config.yaml` stores that sync history; it is safe to delete and is recreated on the next refresh.
 
 **Multi-source Node Merging**: When both `nodes` and `subscriptions` are configured:
 - Inline nodes (defined in `nodes` array) and subscription nodes are merged together
@@ -426,6 +436,8 @@ Supports Base64, plain text, and Clash YAML formats. When subscriptions are conf
 
 For encoded VMess JSON links, the display-name `ps` field, top-level JSON key ordering, and supported base64 encoding variants are also excluded from identity differences. Older port-map keys are automatically normalized on load, preserving existing assignments when upgrading; do not delete `node_ports.json` just to adopt the new identity format.
 
+**Permanent blacklist:** blacklisting from the node monitoring list (including batch blacklist) is permanent by default, with no expiry; only “release” / “batch restore” clears it. Manual bans are saved to `manual_blacklist.json` next to `config.yaml` and restored after a restart or container rebuild. Deleting that file clears all permanent bans without touching automatic failure thresholds or cooldowns.
+
 ## WebUI Dashboard
 
 Access at `http://your-server:9091` (configurable via the `management` section).
@@ -435,9 +447,10 @@ Features:
 - **Dashboard**: Proxy connection shortcuts, real-time node status, traffic charts, region availability, latency monitoring, connectivity probes, and node exports; node search and status filters
 - **Session Routing**: Generate a session ID and HTTP/SOCKS5 URL, copy the full URL or curl command, inspect bindings, and reset one or all named sessions. Previews and startup logs mask passwords; copied URLs contain the actual proxy credentials
 - **Node Config**: Add/edit/delete inline nodes, with search and on-demand 300-row batches
+- **Subscriptions**: Global timed-refresh switch plus per-source cards with enable/disable, per-source timed refresh, single refresh, exclusive activation, delete, add, and refresh-all; shows node count, last success/attempt time, and last error
 - **Diagnostics**: Node statistics and probe timelines, with search and on-demand 300-row batches
 - **Console**: Application logs from the bounded in-memory buffer; polling pauses when the tab is hidden
-- **Settings**: Edit common runtime settings and subscription URLs from the browser; changes persist to `config.yaml`
+- **Settings**: Edit common runtime settings from the browser; changes persist to `config.yaml`
 
 The dashboard and session page adapt to mobile screens. Current node health follows the backend availability flags rather than historical failure totals; failed operations display errors instead of reporting success.
 
@@ -459,7 +472,14 @@ Changing the management password takes effect immediately and invalidates existi
 | `/api/export` | GET | Export local proxy URLs; healthy nodes by default, `all=true` for all nodes, `scheme=http/socks5/all` |
 | `/api/subscription/config` | GET, PUT | Manage subscription URLs |
 | `/api/subscription/status` | GET | Check subscription status |
-| `/api/subscription/refresh` | POST | Trigger manual refresh |
+| `/api/subscription/refresh` | POST | Trigger manual refresh of all enabled sources |
+| `/api/subscription/auto-refresh` | PATCH | Enable or disable the global timed-refresh switch |
+| `/api/subscriptions` | GET, POST | List or add structured subscription sources |
+| `/api/subscriptions/{id}` | GET, PUT, PATCH, DELETE | Read, edit, or delete one subscription |
+| `/api/subscriptions/{id}/enabled` | PATCH | Enable or disable one subscription |
+| `/api/subscriptions/{id}/auto-refresh` | PATCH | Start or stop per-source timed refresh |
+| `/api/subscriptions/{id}/refresh` | POST | Refresh one subscription |
+| `/api/subscriptions/{id}/activate` | POST | Exclusive activation: enable only this source |
 | `/api/nodes/config` | GET, POST, PUT, DELETE | CRUD for node config |
 | `/api/proxy-sessions` | GET, DELETE | List named-session bindings or reset all bindings |
 | `/api/proxy-sessions/{id}` | DELETE | Reset one binding; `id` is the full username, e.g. `wang.account01` |
@@ -506,6 +526,8 @@ services:
 
 In `multi-port`/`hybrid` mode, per-node ports are persisted to `node_ports.json` (next to `config.yaml`) and restored on restart, so each node keeps a stable port across restarts and subscription refreshes. Delete this file to force a clean reassignment.
 
+Permanent operator bans are persisted to `manual_blacklist.json` (next to `config.yaml`) and restored on restart. Mounting the whole configuration directory preserves both sidecars; single-file mounts do not.
+
 ## Troubleshooting
 
 ### Configuration Persistence Issues
@@ -519,6 +541,8 @@ ls -la data/
 [ -f data/config.yaml ]  || echo "missing data/config.yaml"
 [ -d data/config.yaml ]   && echo "BUG: data/config.yaml is a directory (see Quick Start note)"
 [ -d data/nodes.txt ]    && echo "BUG: data/nodes.txt is a directory (see Quick Start note)"
+# Runtime sidecars (presence means they persist; absence is normal and created on demand)
+ls -lh data/node_ports.json data/manual_blacklist.json 2>/dev/null
 ```
 
 **Common Causes and Solutions**:
@@ -545,6 +569,7 @@ ls -la data/
 ```bash
 # Check file modification times
 ls -lh data/config.yaml data/nodes.txt
+ls -lh data/node_ports.json data/manual_blacklist.json 2>/dev/null
 
 # Check container logs for save confirmations
 docker-compose logs -f | grep "Saved"

@@ -2,9 +2,13 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +30,9 @@ type Config struct {
 	ExternalIP       string // 外部 IP 地址，用于导出时替换 0.0.0.0
 	SkipCertVerify   bool   // 全局跳过 SSL 证书验证
 	ProbeConcurrency int    // 并发探测线程数（批量探测与周期健康检查共用）
+	// ManualBlacklistFile persists permanent operator bans across restarts.
+	// Empty disables persistence (tests usually leave it empty).
+	ManualBlacklistFile string
 }
 
 // NodeInfo is static metadata about a proxy entry.
@@ -53,19 +60,20 @@ const maxTimelineSize = 20
 // Snapshot is a runtime view of a proxy node.
 type Snapshot struct {
 	NodeInfo
-	FailureCount      int             `json:"failure_count"`
-	SuccessCount      int64           `json:"success_count"`
-	Blacklisted       bool            `json:"blacklisted"`
-	BlacklistedUntil  time.Time       `json:"blacklisted_until"`
-	ActiveConnections int32           `json:"active_connections"`
-	LastError         string          `json:"last_error,omitempty"`
-	LastFailure       time.Time       `json:"last_failure,omitempty"`
-	LastSuccess       time.Time       `json:"last_success,omitempty"`
-	LastProbeLatency  time.Duration   `json:"last_probe_latency,omitempty"`
-	LastLatencyMs     int64           `json:"last_latency_ms"`
-	Available         bool            `json:"available"`
-	InitialCheckDone  bool            `json:"initial_check_done"`
-	Timeline          []TimelineEvent `json:"timeline,omitempty"`
+	FailureCount         int             `json:"failure_count"`
+	SuccessCount         int64           `json:"success_count"`
+	Blacklisted          bool            `json:"blacklisted"`
+	BlacklistedPermanent bool            `json:"blacklisted_permanent"`
+	BlacklistedUntil     time.Time       `json:"blacklisted_until"`
+	ActiveConnections    int32           `json:"active_connections"`
+	LastError            string          `json:"last_error,omitempty"`
+	LastFailure          time.Time       `json:"last_failure,omitempty"`
+	LastSuccess          time.Time       `json:"last_success,omitempty"`
+	LastProbeLatency     time.Duration   `json:"last_probe_latency,omitempty"`
+	LastLatencyMs        int64           `json:"last_latency_ms"`
+	Available            bool            `json:"available"`
+	InitialCheckDone     bool            `json:"initial_check_done"`
+	Timeline             []TimelineEvent `json:"timeline,omitempty"`
 }
 
 type probeFunc func(ctx context.Context) (time.Duration, error)
@@ -90,6 +98,7 @@ type entry struct {
 	success          int64
 	timeline         []TimelineEvent
 	blacklist        bool
+	permanent        bool
 	until            time.Time
 	lastError        string
 	lastFail         time.Time
@@ -100,7 +109,7 @@ type entry struct {
 	probeRun         *probeRun
 	probeGeneration  uint64
 	release          releaseFunc
-	blacklistFn      func(time.Duration)
+	blacklistFn      func(time.Duration, bool)
 	initialCheckDone bool
 	available        bool
 	mu               sync.RWMutex
@@ -116,9 +125,14 @@ type Manager struct {
 	probeConcurrency int
 	mu               sync.RWMutex
 	nodes            map[string]*entry
-	ctx              context.Context
-	cancel           context.CancelFunc
-	logger           Logger
+	// permanentTags survives ClearNodes/reloads so an operator ban stays in
+	// force until an explicit release, even when shared state is rebuilt.
+	permanentTags   map[string]bool
+	blacklistFile   string
+	blacklistFileMu sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	logger          Logger
 
 	// Sweep progress for the WebUI. probeSweepActive is 1 while probeAllNodes
 	// runs; the counters let the dashboard show a live "初始化探测中 3200/8363".
@@ -208,12 +222,114 @@ func NewManager(cfg Config) (*Manager, error) {
 	m := &Manager{
 		cfg:              cfg,
 		nodes:            make(map[string]*entry),
+		permanentTags:    make(map[string]bool),
+		blacklistFile:    cfg.ManualBlacklistFile,
 		ctx:              ctx,
 		cancel:           cancel,
 		probeConcurrency: clampProbeConcurrency(cfg.ProbeConcurrency),
 	}
 	m.probeDst, m.probeHost, m.probeTLS, m.probeReady = resolveProbeTarget(cfg.ProbeTarget, cfg.SkipCertVerify)
+	m.loadPermanentTags()
 	return m, nil
+}
+
+type manualBlacklistFile struct {
+	Tags []string `json:"tags"`
+}
+
+// loadPermanentTags restores operator bans written by a previous process.
+// A missing file is normal; a corrupt one is logged and ignored so startup
+// is never blocked by a stale sidecar.
+func (m *Manager) loadPermanentTags() {
+	if m.blacklistFile == "" {
+		return
+	}
+	data, err := os.ReadFile(m.blacklistFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("⚠️  [monitor] read manual blacklist %s: %v", m.blacklistFile, err)
+		}
+		return
+	}
+	var file manualBlacklistFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		log.Printf("⚠️  [monitor] decode manual blacklist %s: %v", m.blacklistFile, err)
+		return
+	}
+	m.mu.Lock()
+	for _, tag := range file.Tags {
+		if tag = strings.TrimSpace(tag); tag != "" {
+			m.permanentTags[tag] = true
+		}
+	}
+	m.mu.Unlock()
+}
+
+// setPermanentTag updates the in-memory set and persists it atomically.
+func (m *Manager) setPermanentTag(tag string, permanent bool) {
+	m.mu.Lock()
+	if permanent {
+		m.permanentTags[tag] = true
+	} else {
+		delete(m.permanentTags, tag)
+	}
+	tags := make([]string, 0, len(m.permanentTags))
+	for t := range m.permanentTags {
+		tags = append(tags, t)
+	}
+	m.mu.Unlock()
+	m.persistPermanentTags(tags)
+}
+
+func (m *Manager) persistPermanentTags(tags []string) {
+	if m.blacklistFile == "" {
+		return
+	}
+	sort.Strings(tags)
+	data, err := json.Marshal(manualBlacklistFile{Tags: tags})
+	if err != nil {
+		log.Printf("⚠️  [monitor] encode manual blacklist: %v", err)
+		return
+	}
+	m.blacklistFileMu.Lock()
+	defer m.blacklistFileMu.Unlock()
+	dir := filepath.Dir(m.blacklistFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("⚠️  [monitor] create manual blacklist dir %s: %v", dir, err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".manual_blacklist-*")
+	if err != nil {
+		log.Printf("⚠️  [monitor] create manual blacklist temp file: %v", err)
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Printf("⚠️  [monitor] write manual blacklist: %v", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Printf("⚠️  [monitor] sync manual blacklist: %v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("⚠️  [monitor] close manual blacklist: %v", err)
+		return
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("⚠️  [monitor] chmod manual blacklist: %v", err)
+		return
+	}
+	if err := os.Rename(tmpName, m.blacklistFile); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("⚠️  [monitor] rename manual blacklist: %v", err)
+	}
 }
 
 // SetLogger sets the logger for the manager.
@@ -474,11 +590,15 @@ func (m *Manager) Register(info NodeInfo) *EntryHandle {
 		e.info = info
 		e.mu.Unlock()
 	}
+	if m.permanentTags[info.Tag] {
+		e.blacklistUntil(time.Time{}, true)
+	}
 	return &EntryHandle{ref: e}
 }
 
 // ClearNodes removes all registered nodes. Call before re-registering
 // during a config reload so stale entries don't persist in the dashboard.
+// Permanent operator bans are intentionally kept and re-applied on Register.
 func (m *Manager) ClearNodes() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -666,11 +786,13 @@ func (m *Manager) Release(tag string) error {
 		return errors.New("release not available for this node")
 	}
 	release()
+	m.setPermanentTag(tag, false)
 	return nil
 }
 
-// ManualBlacklist manually blacklists a node for the given duration.
-func (m *Manager) ManualBlacklist(tag string, duration time.Duration) error {
+// ManualBlacklist blacklists a node. A permanent ban has no expiry and is
+// cleared only by Release; otherwise duration controls the cooldown length.
+func (m *Manager) ManualBlacklist(tag string, duration time.Duration, permanent bool) error {
 	e, err := m.entry(tag)
 	if err != nil {
 		return err
@@ -681,10 +803,11 @@ func (m *Manager) ManualBlacklist(tag string, duration time.Duration) error {
 
 	if fn != nil {
 		// Blacklist in pool shared state (affects routing)
-		fn(duration)
+		fn(duration, permanent)
 	}
 	// Also mark in monitor state (affects UI display)
-	e.blacklistUntil(time.Now().Add(duration))
+	e.blacklistUntil(time.Now().Add(duration), permanent)
+	m.setPermanentTag(tag, permanent)
 	return nil
 }
 
@@ -717,20 +840,21 @@ func (e *entry) snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		NodeInfo:          e.info,
-		FailureCount:      e.failure,
-		SuccessCount:      e.success,
-		Blacklisted:       e.blacklist && (e.until.IsZero() || time.Now().Before(e.until)),
-		BlacklistedUntil:  e.until,
-		ActiveConnections: e.active.Load(),
-		LastError:         e.lastError,
-		LastFailure:       e.lastFail,
-		LastSuccess:       e.lastOK,
-		LastProbeLatency:  e.lastProbe,
-		LastLatencyMs:     latencyMs,
-		Available:         e.available,
-		InitialCheckDone:  e.initialCheckDone,
-		Timeline:          timelineCopy,
+		NodeInfo:             e.info,
+		FailureCount:         e.failure,
+		SuccessCount:         e.success,
+		Blacklisted:          e.blacklist && (e.permanent || e.until.IsZero() || time.Now().Before(e.until)),
+		BlacklistedPermanent: e.permanent,
+		BlacklistedUntil:     e.until,
+		ActiveConnections:    e.active.Load(),
+		LastError:            e.lastError,
+		LastFailure:          e.lastFail,
+		LastSuccess:          e.lastOK,
+		LastProbeLatency:     e.lastProbe,
+		LastLatencyMs:        latencyMs,
+		Available:            e.available,
+		InitialCheckDone:     e.initialCheckDone,
+		Timeline:             timelineCopy,
 	}
 }
 
@@ -782,16 +906,22 @@ func (e *entry) appendTimelineLocked(success bool, latencyMs int64, errStr strin
 	}
 }
 
-func (e *entry) blacklistUntil(until time.Time) {
+func (e *entry) blacklistUntil(until time.Time, permanent bool) {
 	e.mu.Lock()
 	e.blacklist = true
-	e.until = until
+	e.permanent = permanent
+	if permanent {
+		e.until = time.Time{}
+	} else {
+		e.until = until
+	}
 	e.mu.Unlock()
 }
 
 func (e *entry) clearBlacklist() {
 	e.mu.Lock()
 	e.blacklist = false
+	e.permanent = false
 	e.until = time.Time{}
 	e.mu.Unlock()
 }
@@ -845,7 +975,7 @@ func (h *EntryHandle) Blacklist(until time.Time) {
 	if h == nil || h.ref == nil {
 		return
 	}
-	h.ref.blacklistUntil(until)
+	h.ref.blacklistUntil(until, false)
 }
 
 // ClearBlacklist removes the blacklist flag.
@@ -889,13 +1019,19 @@ func (h *EntryHandle) SetRelease(fn func()) {
 }
 
 // SetBlacklistFn assigns a manual blacklist function.
-func (h *EntryHandle) SetBlacklistFn(fn func(time.Duration)) {
+func (h *EntryHandle) SetBlacklistFn(fn func(time.Duration, bool)) {
 	if h == nil || h.ref == nil {
 		return
 	}
 	h.ref.mu.Lock()
 	h.ref.blacklistFn = fn
+	permanent := h.ref.permanent
 	h.ref.mu.Unlock()
+	// After a reload the pool's shared state is rebuilt; re-apply the operator
+	// ban as soon as the routing callback is attached again.
+	if permanent && fn != nil {
+		fn(0, true)
+	}
 }
 
 // MarkInitialCheckDone marks the initial health check as completed.

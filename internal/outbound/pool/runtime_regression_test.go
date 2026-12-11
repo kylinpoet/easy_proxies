@@ -96,7 +96,7 @@ func TestManualBlacklistSurvivesProbeAndPoolRecovery(t *testing.T) {
 	tag := "fixture-manual-ban"
 	state := acquireSharedState(tag)
 	defer sharedStateStore.Delete(tag)
-	blacklistSharedMember(tag, time.Hour)
+	blacklistSharedMember(tag, time.Hour, false)
 	if state.releaseIfPermanent(time.Now()) {
 		t.Fatal("automatic health success released an operator ban")
 	}
@@ -113,7 +113,7 @@ func TestManualBlacklistSurvivesProbeAndPoolRecovery(t *testing.T) {
 	if state.isBlacklisted(time.Now()) {
 		t.Fatal("explicit release did not clear operator ban")
 	}
-	blacklistSharedMember(tag, time.Hour)
+	blacklistSharedMember(tag, time.Hour, false)
 	if !state.releaseIfPermanent(time.Now().Add(2 * time.Hour)) {
 		t.Fatal("expired operator ban did not recover")
 	}

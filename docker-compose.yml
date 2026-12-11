@@ -35,10 +35,16 @@ services:
     #     docker run -v ./config.yaml:/etc/easy_proxies/config.yaml -v ./nodes.txt:/etc/easy_proxies/nodes.txt ghcr.io/jasonwong1991/easy_proxies:latest
     #
     volumes:
-      # 方式一：映射配置目录（首次启动自动生成 config.yaml 和 nodes.txt）
+      # 方式一：映射配置目录（推荐，首次启动自动生成 config.yaml 和 nodes.txt）
+      # 该目录同时保存运行时 sidecar：node_ports.json（稳定端口）、
+      # manual_blacklist.json（永久拉黑）和 <config>.ai-tokens.json（AI 令牌）。
+      # 只要整个目录持久化，这些状态在重建容器后都会恢复。
       - ./data:/etc/easy_proxies
-      # 方式二：映射配置文件（需要预先创建）
+      # 方式二：映射配置文件（需要预先创建；注意：单文件挂载不会保存 sidecar，
+      # 需要永久拉黑/端口稳定/ AI 令牌时请改用上面的目录映射）
       # - ./config.yaml:/etc/easy_proxies/config.yaml
       # - ./nodes.txt:/etc/easy_proxies/nodes.txt
+      # - ./node_ports.json:/etc/easy_proxies/node_ports.json
+      # - ./manual_blacklist.json:/etc/easy_proxies/manual_blacklist.json
       # 日志映射目录（当从 WebUI 开启日志写到文件时有效）
       - ./logs:/app/logs

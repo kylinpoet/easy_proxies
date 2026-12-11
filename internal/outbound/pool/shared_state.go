@@ -24,8 +24,11 @@ type sharedMemberState struct {
 	banIsCooldown bool
 	// Operator bans outlive probes and the all-banned recovery path.
 	manualUntil time.Time
-	entry       atomic.Pointer[monitor.EntryHandle]
-	active      atomic.Int32
+	// permanent marks an operator ban with no expiry. Only an explicit release
+	// clears it: time, probes and the all-banned recovery path must not.
+	permanent bool
+	entry     atomic.Pointer[monitor.EntryHandle]
+	active    atomic.Int32
 }
 
 // failureKind classifies a dial failure so the caller can pick the right
@@ -182,10 +185,14 @@ func (s *sharedMemberState) recordFailure(cause error, policy failurePolicy) (in
 		count = s.failures
 		until = time.Now().Add(policy.cooldownFor(kind))
 	}
-	if !until.IsZero() {
+	if s.permanent {
+		// A manual permanent ban must never be shortened or downgraded to a
+		// cooldown by a later dial failure.
+		until = time.Time{}
+	} else if !until.IsZero() {
 		// Never let a short cooldown cut an already-running longer ban short:
 		// a 60s transient blip must not release a node mid-way through a 24h
-		// permanent blacklist. Keep whichever expiry is later.
+		// blacklist. Keep whichever expiry is later.
 		cooldown := kind != faultPermanent
 		if s.blacklisted && s.blacklistedUntil.After(until) {
 			until = s.blacklistedUntil
@@ -215,20 +222,27 @@ func (s *sharedMemberState) blacklistNow(cause error, policy failurePolicy) time
 	until := time.Now().Add(policy.BlacklistDuration)
 
 	s.mu.Lock()
-	if s.blacklisted && s.blacklistedUntil.After(until) {
-		until = s.blacklistedUntil
+	permanent := s.permanent
+	if !permanent {
+		if s.blacklisted && s.blacklistedUntil.After(until) {
+			until = s.blacklistedUntil
+		}
+		s.blacklisted = true
+		s.blacklistedUntil = until
+		s.banIsCooldown = false
+		s.failures = 0
+	} else {
+		until = time.Time{}
 	}
-	s.blacklisted = true
-	s.blacklistedUntil = until
-	s.banIsCooldown = false
-	s.failures = 0
 	s.mu.Unlock()
 
 	if entry := s.entry.Load(); entry != nil {
 		if cause != nil {
 			entry.RecordFailure(cause)
 		}
-		entry.Blacklist(until)
+		if !permanent {
+			entry.Blacklist(until)
+		}
 	}
 	return until
 }
@@ -246,7 +260,7 @@ func (s *sharedMemberState) recordSuccess() {
 // isBlacklisted checks if the node is currently blacklisted, auto-clearing if expired.
 func (s *sharedMemberState) isBlacklisted(now time.Time) bool {
 	s.mu.Lock()
-	expired := s.blacklisted && !now.Before(s.blacklistedUntil)
+	expired := s.blacklisted && !s.permanent && !now.Before(s.blacklistedUntil)
 	if expired {
 		s.blacklisted = false
 		s.blacklistedUntil = time.Time{}
@@ -273,12 +287,21 @@ func (s *sharedMemberState) blacklistRemaining(now time.Time) time.Duration {
 	if !s.blacklisted {
 		return 0
 	}
+	if s.permanent {
+		return -1 // no expiry; callers should treat this as an infinite ban
+	}
 
 	remaining := s.blacklistedUntil.Sub(now)
 	if remaining < 0 {
 		return 0
 	}
 	return remaining
+}
+
+func (s *sharedMemberState) isPermanent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.blacklisted && s.permanent
 }
 
 // forceRelease unconditionally clears all failure and ban state, cooldowns
@@ -291,6 +314,7 @@ func (s *sharedMemberState) forceRelease() {
 	s.blacklistedUntil = time.Time{}
 	s.banIsCooldown = false
 	s.manualUntil = time.Time{}
+	s.permanent = false
 	s.mu.Unlock()
 
 	if entry := s.entry.Load(); entry != nil {
@@ -305,6 +329,10 @@ func (s *sharedMemberState) forceRelease() {
 // Returns true when state was cleared.
 func (s *sharedMemberState) releaseIfPermanent(now time.Time) bool {
 	s.mu.Lock()
+	if s.permanent {
+		s.mu.Unlock()
+		return false
+	}
 	if now.Before(s.manualUntil) || (s.blacklisted && s.banIsCooldown && now.Before(s.blacklistedUntil)) {
 		s.mu.Unlock()
 		return false
@@ -314,6 +342,7 @@ func (s *sharedMemberState) releaseIfPermanent(now time.Time) bool {
 	s.blacklistedUntil = time.Time{}
 	s.banIsCooldown = false
 	s.manualUntil = time.Time{}
+	s.permanent = false
 	s.mu.Unlock()
 
 	if entry := s.entry.Load(); entry != nil {
@@ -348,7 +377,8 @@ func releaseSharedMember(tag string) {
 }
 
 // blacklistSharedMember manually blacklists a node in pool shared state.
-func blacklistSharedMember(tag string, duration time.Duration) {
+// permanent bans have no expiry and are only cleared by an explicit release.
+func blacklistSharedMember(tag string, duration time.Duration, permanent bool) {
 	if state, ok := lookupSharedState(tag); ok {
 		until := time.Now().Add(duration)
 		state.mu.Lock()
@@ -356,6 +386,11 @@ func blacklistSharedMember(tag string, duration time.Duration) {
 		state.blacklistedUntil = until
 		state.banIsCooldown = false // an operator-issued ban is not a cooldown
 		state.manualUntil = until
+		state.permanent = permanent
+		if permanent {
+			state.blacklistedUntil = time.Time{}
+			state.manualUntil = time.Time{}
+		}
 		state.failures = 0
 		state.mu.Unlock()
 	}

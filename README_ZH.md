@@ -24,7 +24,7 @@ Easy Proxies 是一个基于 sing-box 的代理池管理工具。
   - **手动拉黑/解封节点**
   - 动态设置（`external_ip`、`probe_target`、`skip_cert_verify`、`geoip`）
   - 节点配置增删改查 + 重载
-  - 订阅状态查询 + 手动刷新 + **保存即时生效**
+  - **订阅管理页**：全局定时更新总开关；每个订阅独立启用/禁用、定时更新开关、单订阅刷新、独占启用、删除；显示节点数、最近成功/尝试时间与最近错误；支持新增订阅与全量刷新（订阅配置统一在此页维护，系统设置不再提供订阅面板）
   - **实时日志控制台**（有界内存日志缓冲区，标签页隐藏时暂停轮询）
 - 面板支持移动端布局；节点当前状态以服务端可用性为准，历史失败次数不等于当前异常，操作失败会展示实际错误。
 - 新增可配置 DNS 解析器（对 VMess 域名节点非常关键）。
@@ -364,6 +364,9 @@ dns:
   - `nodes_file` 作为订阅节点写入路径
   - 启动阶段不再从 `nodes_file` 读取节点
   - 可通过 `subscription_refresh.fetch_concurrency` 调整订阅抓取并发数（默认 16，最大 32）
+  - 结构化 `subscription_items` 可逐项设置启用状态、定时更新、间隔与超时；`subscriptions` 旧 URL 列表继续兼容
+  - 面板「订阅管理」页支持逐项启用/禁用、停止/启用自动刷新、单订阅刷新、独占启用、删除，以及新增订阅和全量刷新；节点数、最近成功/尝试时间与最近错误由后端按订阅统计，历史保存在 config.yaml 同目录的 `subscription_status.json`（可安全删除，下次刷新重建）
+  - 新增或编辑单个订阅只刷新该订阅，不会重拉其它订阅；禁用或删除订阅时会重建其余启用订阅的节点
 - `nodes`（内联节点）只要存在就会参与运行。
 - **多来源节点合并**：当同时配置 `nodes` 和 `subscriptions` 时：
   - 内联节点（config.yaml 中的 `nodes`）和订阅节点会合并使用
@@ -372,6 +375,7 @@ dns:
   - 各节点的来源标识（inline/subscription）会在管理界面中显示
 - **端口稳定**（multi-port/hybrid）：节点按 URI 稳定标识（忽略名称与参数顺序），订阅改名或重排都保持同一本地端口；分配结果保存到 config.yaml 同目录的 `node_ports.json`，重启后自动恢复。删除该文件可强制重新分配。
   - VMess base64 JSON 链接还忽略名称字段 `ps`、顶层 JSON 字段顺序和支持的 base64 编码形式差异。旧版端口映射 key 会在载入时自动归一化并复用既有端口，升级身份格式时不需要删除 `node_ports.json`。
+- **永久拉黑**：管理面板「节点监控列表」的拉黑（含批量拉黑）默认永久生效，不设到期时间；只有「解封/批量还原」能清除。永久拉黑保存在 config.yaml 同目录的 `manual_blacklist.json`，重启或重建容器后自动恢复。删除该文件会清空全部永久拉黑（不影响自动熔断/冷却配置）。
 
 ## 协议支持注意事项
 
@@ -402,7 +406,13 @@ dns:
 - `POST /api/nodes/probe-all`（SSE）
 - `GET /api/export`（默认导出健康节点，`all=true` 导出全部；`scheme=http/socks5/all`）
 - `GET|PUT /api/subscription/config`
-- `GET|POST /api/subscription/status|refresh`
+- `GET|POST /api/subscription/status|refresh`（`refresh` 刷新全部启用的订阅）
+- `PATCH /api/subscription/auto-refresh`（开关全局定时更新，不抓取节点）
+- `GET|POST /api/subscriptions`（结构化订阅列表 / 新增）
+- `GET|PUT|PATCH|DELETE /api/subscriptions/{id}`
+- `PATCH /api/subscriptions/{id}/enabled|auto-refresh`
+- `POST /api/subscriptions/{id}/refresh`（单订阅刷新）
+- `POST /api/subscriptions/{id}/activate`（独占启用，仅保留该订阅）
 - `GET|POST|PUT|DELETE /api/nodes/config[...]`
 - `GET|DELETE /api/proxy-sessions`（命名会话绑定列表 / 重置全部绑定）
 - `DELETE /api/proxy-sessions/{id}`（重置单个绑定；id 为完整用户名，例如 `wang.account01`）
@@ -419,7 +429,7 @@ dns:
 
 - 重载（`/api/reload` 或订阅刷新）会中断现有连接。
 - Settings API 会把配置写回 `config.yaml`；部分设置需要重载后才能完全生效。
-- 管理密码无需重载；修改后需要重新登录。关闭订阅定时刷新不影响手动刷新；任一订阅源失败或返回空内容时保留原有订阅集合并提示错误。
+- 管理密码无需重载；修改后需要重新登录。订阅定时更新总开关关闭后，单个订阅的“定时更新”也不会触发，但仍可手动刷新；任一订阅源失败或返回空内容时保留原有订阅集合并提示错误。
 - 建议挂载配置目录，常规保存使用原子替换并保留文件权限；单文件挂载使用锁内原地写兼容路径，不具备相同的断电/进程崩溃原子性保障。
 - 省略项默认值可在 `internal/config/config.go` 中查看。
 - 日志轮转通过 `log` 配置段设置；当 `output: file` 时，日志同时写入控制台和文件，并自动轮转。
@@ -437,6 +447,8 @@ ls -la data/
 [ -f data/config.yaml ]  || echo "缺少 data/config.yaml"
 [ -d data/config.yaml ]   && echo "异常：data/config.yaml 是目录（见快速开始说明）"
 [ -d data/nodes.txt ]    && echo "异常：data/nodes.txt 是目录（见快速开始说明）"
+# 运行时 sidecar（存在即可持久化；缺失属正常，应用会在需要时创建）
+ls -lh data/node_ports.json data/manual_blacklist.json 2>/dev/null
 ```
 
 **常见原因和解决方案**：
@@ -463,6 +475,7 @@ ls -la data/
 ```bash
 # 查看文件修改时间
 ls -lh data/config.yaml data/nodes.txt
+ls -lh data/node_ports.json data/manual_blacklist.json 2>/dev/null
 
 # 查看容器日志，确认保存成功
 docker-compose logs -f | grep "Saved"

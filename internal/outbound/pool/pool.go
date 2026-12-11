@@ -667,8 +667,9 @@ func (p *poolOutbound) availableMembersLocked(now time.Time, network string, buf
 		// Check blacklist via shared state (auto-clears if expired)
 		if member.shared != nil && member.shared.isBlacklisted(now) {
 			// Log blacklisted nodes for debugging
-			remaining := member.shared.blacklistRemaining(now)
-			if remaining > 0 {
+			if member.shared.isPermanent() {
+				p.logger.Debug("skipping permanently blacklisted node: ", member.tag)
+			} else if remaining := member.shared.blacklistRemaining(now); remaining > 0 {
 				p.logger.Debug("skipping blacklisted node: ", member.tag, ", remaining: ", remaining.Round(time.Second))
 			}
 			continue
@@ -866,12 +867,17 @@ func (p *poolOutbound) recordFailure(member *memberState, cause error) {
 		p.logger.Warn("proxy ", member.tag, " transient failure, cooling down for ", cooldown, " until ", until.Format("15:04:05"), ": ", cause)
 		log.Printf("[pool] %s transient failure, cooldown %s until %s: %v", member.tag, cooldown, until.Format("15:04:05"), cause)
 	case blacklisted:
-		// Report the real remaining span, not the configured duration: an
-		// already-running longer ban wins over a fresh one, so `until` can be
-		// further out than BlacklistDuration.
-		remaining := time.Until(until).Round(time.Second)
-		p.logger.Warn("proxy ", member.tag, " blacklisted for ", remaining, ": ", cause)
-		log.Printf("⚠️  [pool] %s BLACKLISTED for %s (until %s): %v", member.tag, remaining, until.Format("15:04:05"), cause)
+		if member.shared.isPermanent() {
+			p.logger.Warn("proxy ", member.tag, " permanently blacklisted: ", cause)
+			log.Printf("⚠️  [pool] %s PERMANENTLY BLACKLISTED: %v", member.tag, cause)
+		} else {
+			// Report the real remaining span, not the configured duration: an
+			// already-running longer ban wins over a fresh one, so `until` can be
+			// further out than BlacklistDuration.
+			remaining := time.Until(until).Round(time.Second)
+			p.logger.Warn("proxy ", member.tag, " blacklisted for ", remaining, ": ", cause)
+			log.Printf("⚠️  [pool] %s BLACKLISTED for %s (until %s): %v", member.tag, remaining, until.Format("15:04:05"), cause)
+		}
 		log.Printf("    To release immediately, use WebUI or: POST /api/nodes/%s/release", member.tag)
 	default:
 		p.logger.Warn("proxy ", member.tag, " failure ", failures, "/", p.options.FailureThreshold, ": ", cause)
@@ -891,9 +897,14 @@ func (p *poolOutbound) recordPinFailure(member *memberState, cause error) {
 		return
 	}
 	until := member.shared.blacklistNow(cause, p.failurePolicy())
-	remaining := time.Until(until).Round(time.Second)
-	p.logger.Warn("proxy ", member.tag, " blacklisted for ", remaining, " after a session pin failed to dial: ", cause)
-	log.Printf("⚠️  [pool] %s BLACKLISTED for %s (session pin dial failure, until %s): %v", member.tag, remaining, until.Format("15:04:05"), cause)
+	if member.shared.isPermanent() {
+		p.logger.Warn("proxy ", member.tag, " permanently blacklisted after a session pin failed to dial: ", cause)
+		log.Printf("⚠️  [pool] %s PERMANENTLY BLACKLISTED (session pin dial failure): %v", member.tag, cause)
+	} else {
+		remaining := time.Until(until).Round(time.Second)
+		p.logger.Warn("proxy ", member.tag, " blacklisted for ", remaining, " after a session pin failed to dial: ", cause)
+		log.Printf("⚠️  [pool] %s BLACKLISTED for %s (session pin dial failure, until %s): %v", member.tag, remaining, until.Format("15:04:05"), cause)
+	}
 	log.Printf("    To release immediately, use WebUI or: POST /api/nodes/%s/release", member.tag)
 }
 
@@ -1091,10 +1102,10 @@ func (p *poolOutbound) makeReleaseByTagFunc(tag string) func() {
 	}
 }
 
-// makeBlacklistByTagFunc creates a blacklist function for manual ban via API
-func (p *poolOutbound) makeBlacklistByTagFunc(tag string) func(time.Duration) {
-	return func(duration time.Duration) {
-		blacklistSharedMember(tag, duration)
+// makeBlacklistByTagFunc creates a blacklist function for manual ban via API.
+func (p *poolOutbound) makeBlacklistByTagFunc(tag string) func(time.Duration, bool) {
+	return func(duration time.Duration, permanent bool) {
+		blacklistSharedMember(tag, duration, permanent)
 	}
 }
 

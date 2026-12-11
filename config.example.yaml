@@ -162,6 +162,26 @@ geoip:
 # subscriptions:
 #   - "https://example.com/subscribe?token=xxx"
 #   - "https://another.com/api/v1/client/subscribe?token=yyy"
+#
+# 方式 1b: 结构化订阅（推荐，可为每个订阅单独设置启用状态与定时更新）
+# 存在 subscription_items 时优先使用它；旧 subscriptions 列表仅在缺失时兼容转换。
+# subscription_items:
+#   - id: "sub-1"
+#     name: "主订阅"
+#     url: "https://example.com/subscribe?token=xxx"
+#     enabled: true
+#     auto_refresh: true
+#     interval: 1h
+#     timeout: 30s
+#     sort_order: 0
+#   - id: "sub-2"
+#     name: "备用订阅"
+#     url: "https://another.com/api/v1/client/subscribe?token=yyy"
+#     enabled: false
+#     auto_refresh: false
+#     interval: 6h
+#     timeout: 30s
+#     sort_order: 1
 
 # ───────────────────────────────────────────────────────────────
 # 方式 2: 节点文件（每行一个代理 URI）

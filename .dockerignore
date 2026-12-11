@@ -21,6 +21,10 @@ config*.yaml
 !config.example.yaml
 nodes.txt*
 node_ports*.json
+manual_blacklist*.json
+subscription_status*.json
+.manual_blacklist-*
+.subscription_status-*
 .env
 .env.*
 *.bak

@@ -34,9 +34,10 @@ type Config struct {
 	GeoIP               GeoIPConfig               `yaml:"geoip"`
 	Log                 LogConfig                 `yaml:"log"`
 	Nodes               []NodeConfig              `yaml:"nodes"`
-	NodesFile           string                    `yaml:"nodes_file"`    // 节点文件路径，每行一个 URI
-	Subscriptions       []string                  `yaml:"subscriptions"` // 订阅链接列表
-	ExternalIP          string                    `yaml:"external_ip"`   // 外部 IP 地址，用于导出时替换 0.0.0.0
+	NodesFile           string                    `yaml:"nodes_file"`         // 节点文件路径，每行一个 URI
+	Subscriptions       []string                  `yaml:"subscriptions"`      // 订阅链接列表（兼容旧配置）
+	SubscriptionItems   []SubscriptionEntry       `yaml:"subscription_items"` // 结构化订阅，优先于 subscriptions
+	ExternalIP          string                    `yaml:"external_ip"`        // 外部 IP 地址，用于导出时替换 0.0.0.0
 	LogLevel            string                    `yaml:"log_level"`
 	SkipCertVerify      bool                      `yaml:"skip_cert_verify"` // 全局跳过 SSL 证书验证
 
@@ -180,13 +181,152 @@ type ManagementConfig struct {
 
 // SubscriptionRefreshConfig controls subscription auto-refresh and reload settings.
 type SubscriptionRefreshConfig struct {
-	Enabled            bool          `yaml:"enabled"`              // 是否启用定时刷新
-	Interval           time.Duration `yaml:"interval"`             // 刷新间隔，默认 1 小时
-	Timeout            time.Duration `yaml:"timeout"`              // 获取订阅的超时时间
+	Enabled            bool          `yaml:"enabled"`              // 是否启用定时刷新（总开关）
+	Interval           time.Duration `yaml:"interval"`             // 默认刷新间隔，默认 1 小时
+	Timeout            time.Duration `yaml:"timeout"`              // 默认获取订阅的超时时间
 	HealthCheckTimeout time.Duration `yaml:"health_check_timeout"` // 新节点健康检查超时
 	DrainTimeout       time.Duration `yaml:"drain_timeout"`        // 旧实例排空超时时间
 	MinAvailableNodes  int           `yaml:"min_available_nodes"`  // 最少可用节点数，低于此值不切换
 	FetchConcurrency   int           `yaml:"fetch_concurrency"`    // 订阅抓取并发数，默认 16，最大 32
+}
+
+// SubscriptionEntry is one independently managed subscription source. The
+// legacy `subscriptions` string list remains supported and is converted into
+// entries when `subscription_items` is absent.
+type SubscriptionEntry struct {
+	ID          string        `yaml:"id,omitempty" json:"id,omitempty"`
+	Name        string        `yaml:"name" json:"name"`
+	URL         string        `yaml:"url" json:"url"`
+	Enabled     bool          `yaml:"enabled" json:"enabled"`
+	AutoRefresh bool          `yaml:"auto_refresh" json:"auto_refresh"`
+	Interval    time.Duration `yaml:"interval,omitempty" json:"interval,omitempty"`
+	Timeout     time.Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	SortOrder   int           `yaml:"sort_order,omitempty" json:"sort_order,omitempty"`
+}
+
+// NormalizeSubscriptionItems fills defaults, enforces unique URLs/IDs and
+// keeps the legacy URL list in sync. It is safe to call repeatedly.
+func (c *Config) NormalizeSubscriptionItems() {
+	if c == nil {
+		return
+	}
+	if len(c.SubscriptionItems) == 0 {
+		urls := dedupeSubscriptionURLsInOrder(c.Subscriptions)
+		for i, rawURL := range urls {
+			c.SubscriptionItems = append(c.SubscriptionItems, SubscriptionEntry{
+				ID: fmt.Sprintf("sub-%d", i+1), Name: fmt.Sprintf("订阅 %d", i+1), URL: rawURL,
+				Enabled: true, AutoRefresh: true, Interval: c.defaultSubscriptionInterval(),
+				Timeout: c.defaultSubscriptionTimeout(), SortOrder: i,
+			})
+		}
+		return
+	}
+	seenURLs := make(map[string]struct{}, len(c.SubscriptionItems))
+	seenIDs := make(map[string]struct{}, len(c.SubscriptionItems))
+	normalized := make([]SubscriptionEntry, 0, len(c.SubscriptionItems))
+	for _, item := range c.SubscriptionItems {
+		item.URL = strings.TrimSpace(item.URL)
+		if item.URL == "" {
+			continue
+		}
+		if _, exists := seenURLs[item.URL]; exists {
+			continue
+		}
+		seenURLs[item.URL] = struct{}{}
+		item.Name = strings.TrimSpace(item.Name)
+		if item.Name == "" {
+			item.Name = fmt.Sprintf("订阅 %d", len(normalized)+1)
+		}
+		if item.ID == "" {
+			item.ID = fmt.Sprintf("sub-%d", len(normalized)+1)
+		}
+		if _, exists := seenIDs[item.ID]; exists {
+			item.ID = fmt.Sprintf("sub-%d", len(normalized)+1)
+		}
+		// The regenerated ID may still collide with an existing one; make it
+		// unique by appending an ordinal while preserving user-provided IDs.
+		for suffix := 2; ; suffix++ {
+			if _, exists := seenIDs[item.ID]; !exists {
+				break
+			}
+			item.ID = fmt.Sprintf("sub-%d-%d", len(normalized)+1, suffix)
+		}
+		seenIDs[item.ID] = struct{}{}
+		if item.Interval <= 0 {
+			item.Interval = c.defaultSubscriptionInterval()
+		}
+		if item.Timeout <= 0 {
+			item.Timeout = c.defaultSubscriptionTimeout()
+		}
+		normalized = append(normalized, item)
+	}
+	c.SubscriptionItems = normalized
+	c.Subscriptions = c.AllSubscriptionURLs()
+}
+
+func (c *Config) defaultSubscriptionInterval() time.Duration {
+	if c.SubscriptionRefresh.Interval > 0 {
+		return c.SubscriptionRefresh.Interval
+	}
+	return time.Hour
+}
+
+func (c *Config) defaultSubscriptionTimeout() time.Duration {
+	if c.SubscriptionRefresh.Timeout > 0 {
+		return c.SubscriptionRefresh.Timeout
+	}
+	return 30 * time.Second
+}
+
+// AllSubscriptionURLs returns every configured subscription URL, enabled or
+// not. It preserves legacy behavior for callers that only inspect the list.
+func (c *Config) AllSubscriptionURLs() []string {
+	if len(c.SubscriptionItems) == 0 {
+		return append([]string(nil), c.Subscriptions...)
+	}
+	urls := make([]string, 0, len(c.SubscriptionItems))
+	for _, item := range c.SubscriptionItems {
+		urls = append(urls, item.URL)
+	}
+	return urls
+}
+
+// EnabledSubscriptionURLs returns URLs that may contribute nodes.
+func (c *Config) EnabledSubscriptionURLs() []string {
+	if len(c.SubscriptionItems) == 0 {
+		return append([]string(nil), c.Subscriptions...)
+	}
+	urls := make([]string, 0, len(c.SubscriptionItems))
+	for _, item := range c.SubscriptionItems {
+		if item.Enabled {
+			urls = append(urls, item.URL)
+		}
+	}
+	return urls
+}
+
+func dedupeSubscriptionURLsInOrder(urls []string) []string {
+	seen := make(map[string]struct{}, len(urls))
+	out := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		if _, exists := seen[u]; exists {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func cloneSubscriptionItems(items []SubscriptionEntry) []SubscriptionEntry {
+	if items == nil {
+		return nil
+	}
+	return append([]SubscriptionEntry(nil), items...)
 }
 
 // NodeSource indicates where a node configuration originated from.
@@ -450,6 +590,9 @@ func (c *Config) normalize() error {
 		c.SubscriptionRefresh.MinAvailableNodes = 1
 	}
 	c.SubscriptionRefresh.FetchConcurrency = normalizeSubscriptionFetchConcurrency(c.SubscriptionRefresh.FetchConcurrency)
+	// Structured subscription items are authoritative; legacy URL lists are
+	// converted once so older config.yaml files keep working unchanged.
+	c.NormalizeSubscriptionItems()
 
 	// Mark inline nodes with source
 	for idx := range c.Nodes {
@@ -477,7 +620,7 @@ func (c *Config) normalize() error {
 		}
 		cachedNodes, cacheErr := loadNodesFromFile(nodesFilePath)
 
-		subNodes, stats := FetchSubscriptionNodes(context.Background(), c.Subscriptions, SubscriptionFetchOptions{
+		subNodes, stats := FetchSubscriptionNodes(context.Background(), c.EnabledSubscriptionURLs(), SubscriptionFetchOptions{
 			Timeout:     c.SubscriptionRefresh.Timeout,
 			Concurrency: c.SubscriptionRefresh.FetchConcurrency,
 			Loggerf:     log.Printf,
@@ -2045,6 +2188,7 @@ func (c *Config) SaveSubscriptionSettings() error {
 	}
 	return updateConfigFile(c.filePath, func(saved *Config) {
 		saved.Subscriptions = append([]string(nil), c.Subscriptions...)
+		saved.SubscriptionItems = cloneSubscriptionItems(c.SubscriptionItems)
 		saved.SubscriptionRefresh = c.SubscriptionRefresh
 	})
 }
@@ -2069,6 +2213,7 @@ func (c *Config) saveSettings(includeSubscriptions bool) error {
 		saveCfg.Log = c.Log
 		if includeSubscriptions {
 			saveCfg.Subscriptions = append([]string(nil), c.Subscriptions...)
+			saveCfg.SubscriptionItems = cloneSubscriptionItems(c.SubscriptionItems)
 			saveCfg.SubscriptionRefresh = c.SubscriptionRefresh
 		}
 		saveCfg.GeoIP = c.GeoIP

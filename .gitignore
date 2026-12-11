@@ -9,9 +9,15 @@
 config.yaml
 nodes.txt
 node_ports.json
+manual_blacklist.json
+subscription_status.json
 config.yaml.lock
 nodes.txt.lock
 node_ports.json.lock
+manual_blacklist.json.lock
+subscription_status.json.lock
+.manual_blacklist-*
+.subscription_status-*
 *.ai-tokens.json
 .ai-tokens-*
 
