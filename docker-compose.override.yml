@@ -1,0 +1,32 @@
+services:
+  easy_proxies:
+    # 本地源码构建，产物直接打上 compose 中声明的同名镜像 tag，不再拉取远程镜像。
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${EASY_PROXIES_VERSION:-dev}
+        COMMIT: ${EASY_PROXIES_COMMIT:-}
+        BUILD_DATE: ${EASY_PROXIES_BUILD_DATE:-}
+        # proxy.golang.org 在本机不可达，改用国内代理。
+        GOPROXY: https://goproxy.cn,direct
+        # docker CLI 会从 ~/.docker/config.json 注入不可达的 192.168.1.238:7890，
+        # 导致构建阶段 apt-get 失败，这里显式清空走直连。
+        HTTP_PROXY: ""
+        HTTPS_PROXY: ""
+        http_proxy: ""
+        https_proxy: ""
+        NO_PROXY: "*"
+        no_proxy: "*"
+    # 与 ./data 下配置文件的所有者保持一致（nobody:nogroup），
+    # 否则无法写入 node_ports.json / manual_blacklist.json 等 sidecar。
+    user: "65534:65534"
+    environment:
+      # 本机 docker CLI 的 config.json 注入了不可达的 192.168.1.238:7890 代理，
+      # 会导致订阅刷新失败；此处禁用代理走直连。
+      NO_PROXY: "*"
+      no_proxy: "*"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
